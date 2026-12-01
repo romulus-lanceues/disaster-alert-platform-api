@@ -1,0 +1,31 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "geometry": { "type": "Point", "coordinates": [128.3, 26.3] },
+      "properties": {
+        "eventtype": "TC",
+        "eventid": 1001234,
+        "episodeid": 38,
+        "eventname": "FUNG-WONG-25",
+        "source": "JTWC",
+        "fromdate": "2025-11-04T06:00:00",
+        "todate": "2025-11-13T12:00:00",
+        "datemodified": "2026-02-11T15:18:59.037",
+        "country": "Philippines, China, Japan",
+        "alertlevel": "Red",
+        "episodealertlevel": "Green",
+        "url": {
+          "geometry": "https://www.gdacs.org/gdacsapi/api/polygons/getgeometry?eventtype=TC&eventid=1001234&episodeid=38",
+          "report": "https://www.gdacs.org/report.aspx?eventid=1001234&episodeid=38&eventtype=TC"
+        },
+        "severitydata": { "severity": 212.9616, "severityunit": "km/h" }
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "eventtype": "EQ", "eventid": 123 }
+    }
+  ]
+}

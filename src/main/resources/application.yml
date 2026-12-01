@@ -95,6 +95,12 @@ usgs:
     min-longitude: 116.0
     max-longitude: 128.0
 
+gdacs:
+  base-url: https://www.gdacs.org/gdacsapi
+  poll-interval: PT15M
+  connect-timeout: PT5S
+  read-timeout: PT20S
+
 alert:
   matching:
     batch-size: 200
