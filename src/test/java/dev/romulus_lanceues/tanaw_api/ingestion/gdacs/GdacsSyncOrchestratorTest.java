@@ -24,13 +24,14 @@ import static org.mockito.Mockito.times;
 class GdacsSyncOrchestratorTest {
 
     @Test
-    void schedulesDiscoveryWithTheConfiguredFifteenMinuteDelay() throws IOException {
+    void schedulesFirstPollAfterThreeMinutesAndLaterPollsAfterFifteenMinutes() throws IOException {
         var client = mock(GdacsClient.class);
         var properties = new YamlPropertySourceLoader().load("application", new ClassPathResource("application.yml"));
 
         try (var context = new AnnotationConfigApplicationContext()) {
             properties.forEach(context.getEnvironment().getPropertySources()::addLast);
             context.registerBean(GdacsClient.class, () -> client);
+            context.registerBean(GdacsCyclonePersistence.class, () -> mock(GdacsCyclonePersistence.class));
             context.register(SchedulingConfig.class, GdacsSyncOrchestrator.class);
             context.refresh();
 
@@ -38,7 +39,7 @@ class GdacsSyncOrchestratorTest {
             assertThat(scheduler.getScheduledTasks()).singleElement().satisfies(task ->
                     assertThat(task.getTask()).isInstanceOfSatisfying(FixedDelayTask.class, fixedDelay -> {
                         assertThat(fixedDelay.getIntervalDuration()).isEqualTo(Duration.ofMinutes(15));
-                        assertThat(fixedDelay.getInitialDelayDuration()).isEqualTo(Duration.ofMinutes(15));
+                        assertThat(fixedDelay.getInitialDelayDuration()).isEqualTo(Duration.ofMinutes(3));
                     }));
             then(client).shouldHaveNoInteractions();
         }
@@ -50,7 +51,7 @@ class GdacsSyncOrchestratorTest {
         given(client.fetchRecentCyclones())
                 .willThrow(new ResourceAccessException("Read timed out"))
                 .willReturn(new GdacsResponse(List.of(), 0, 0));
-        var orchestrator = new GdacsSyncOrchestrator(client);
+        var orchestrator = new GdacsSyncOrchestrator(client, mock(GdacsCyclonePersistence.class));
 
         orchestrator.sync();
         then(client).should().fetchRecentCyclones();
