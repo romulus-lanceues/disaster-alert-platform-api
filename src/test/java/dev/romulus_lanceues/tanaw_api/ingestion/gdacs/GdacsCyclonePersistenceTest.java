@@ -78,6 +78,7 @@ class GdacsCyclonePersistenceTest {
         assertThat(jdbc.queryForList("""
                 SELECT gdacs_episode_id FROM typhoon_episode WHERE disaster_event_id = ?
                 """, Long.class, stormId)).containsExactlyInAnyOrder(19L, 38L);
+        assertThat(pendingGeometryEpisodes("1001234")).containsExactly(38L);
         assertThat(jdbc.queryForObject("""
                 SELECT id FROM typhoon_episode WHERE disaster_event_id = ? AND gdacs_episode_id = 38
                 """, UUID.class, stormId)).isEqualTo(episodeId);
@@ -113,9 +114,13 @@ class GdacsCyclonePersistenceTest {
     void fillsMissingGeometryAndProtectsNewerEpisodeGeometryFromReplay() throws IOException {
         var original = episode(38, properties -> {
             properties.put("eventid", 1001236);
-            ((ObjectNode) properties.path("url")).remove("geometry");
+            ((ObjectNode) properties.path("url")).put("geometry", " \t\r\n");
         });
         var filled = episode(38, properties -> properties.put("eventid", 1001236));
+        var metadataRevision = episode(38, properties -> {
+            properties.put("eventid", 1001236);
+            properties.put("datemodified", "2026-02-11T16:18:59.037");
+        });
         var correction = episode(38, properties -> {
             properties.put("eventid", 1001236);
             properties.put("datemodified", "2026-02-12T15:18:59.037");
@@ -125,11 +130,12 @@ class GdacsCyclonePersistenceTest {
         var newerWithoutGeometry = episode(38, properties -> {
             properties.put("eventid", 1001236);
             properties.put("datemodified", "2026-02-13T15:18:59.037");
-            ((ObjectNode) properties.path("url")).put("geometry", " ");
+            ((ObjectNode) properties.path("url")).put("geometry", "\t\n");
         });
         given(client.fetchRecentCyclones()).willReturn(
                 new GdacsResponse(List.of(original), 1, 0),
                 new GdacsResponse(List.of(filled), 1, 0),
+                new GdacsResponse(List.of(metadataRevision), 1, 0),
                 new GdacsResponse(List.of(correction), 1, 0),
                 new GdacsResponse(List.of(filled, newerWithoutGeometry), 2, 0));
 
@@ -139,17 +145,67 @@ class GdacsCyclonePersistenceTest {
                 JOIN disaster_events d ON d.id = e.disaster_event_id
                 WHERE d.source = 'GDACS' AND d.external_id = '1001236'
                 """, UUID.class);
+        assertThat(geometryUrl(episodeId)).isNull();
+        assertThat(pendingGeometryEpisodes("1001236")).isEmpty();
+
+        // V18 allowed a whitespace-only URL to be stored before pending work was tracked.
+        jdbc.update("UPDATE typhoon_episode SET geometry_url = ? WHERE id = ?", "\t\n", episodeId);
         orchestrator.sync();
         assertThat(geometryUrl(episodeId)).isEqualTo(filled.properties().url().geometry());
+        assertThat(pendingGeometryEpisodes("1001236")).containsExactly(38L);
 
+        jdbc.update("UPDATE typhoon_episode SET geometry_fetch_pending = FALSE WHERE id = ?", episodeId);
+        orchestrator.sync();
+        assertThat(pendingGeometryEpisodes("1001236")).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT source_modified_at FROM typhoon_episode WHERE id = ?",
+                OffsetDateTime.class, episodeId)).isEqualTo(OffsetDateTime.parse("2026-02-11T16:18:59.037Z"));
         orchestrator.sync();
         orchestrator.sync();
 
+        assertThat(pendingGeometryEpisodes("1001236")).containsExactly(38L);
         assertThat(geometryUrl(episodeId)).isEqualTo(correction.properties().url().geometry());
         assertThat(jdbc.queryForObject("""
                 SELECT raw_payload #>> '{properties,url,geometry}' FROM typhoon_episode WHERE id = ?
                 """, String.class, episodeId)).isEqualTo(correction.properties().url().geometry());
         assertThat(jdbc.queryForObject("SELECT count(*) FROM notifications", Long.class)).isZero();
+    }
+
+    @Test
+    void supersedesPendingGeometryEvenIfTheSuccessorHasNoUrl() throws IOException {
+        var original = episode(38, properties -> properties.put("eventid", 1001237));
+        var successorWithoutUrl = episode(39, properties -> {
+            properties.put("eventid", 1001237);
+            ((ObjectNode) properties.path("url")).remove("geometry");
+        });
+        var olderCorrection = episode(38, properties -> {
+            properties.put("eventid", 1001237);
+            properties.put("datemodified", "2026-02-13T15:18:59.037");
+            var urls = (ObjectNode) properties.path("url");
+            urls.put("geometry", urls.path("geometry").asString() + "&polygontype=track");
+        });
+        var successorWithUrl = episode(39, properties -> properties.put("eventid", 1001237));
+        given(client.fetchRecentCyclones()).willReturn(
+                new GdacsResponse(List.of(original), 1, 0),
+                new GdacsResponse(List.of(successorWithoutUrl), 1, 0),
+                new GdacsResponse(List.of(olderCorrection), 1, 0),
+                new GdacsResponse(List.of(successorWithUrl), 1, 0));
+
+        orchestrator.sync();
+        assertThat(pendingGeometryEpisodes("1001237")).containsExactly(38L);
+        orchestrator.sync();
+        assertThat(pendingGeometryEpisodes("1001237")).isEmpty();
+        orchestrator.sync();
+        assertThat(pendingGeometryEpisodes("1001237")).isEmpty();
+        orchestrator.sync();
+        assertThat(pendingGeometryEpisodes("1001237")).containsExactly(39L);
+    }
+
+    private List<Long> pendingGeometryEpisodes(String eventId) {
+        return jdbc.queryForList("""
+                SELECT e.gdacs_episode_id FROM typhoon_episode e
+                JOIN disaster_events d ON d.id = e.disaster_event_id
+                WHERE d.source = 'GDACS' AND d.external_id = ? AND e.geometry_fetch_pending
+                """, Long.class, eventId);
     }
 
     private String geometryUrl(UUID episodeId) {

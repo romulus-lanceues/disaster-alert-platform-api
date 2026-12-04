@@ -46,6 +46,9 @@ public class TyphoonEpisode {
     @Column(name = "geometry_url", columnDefinition = "TEXT")
     private String geometryUrl;
 
+    @Column(name = "geometry_fetch_pending", nullable = false)
+    private boolean geometryFetchPending;
+
     @JdbcTypeCode(SqlTypes.JSON)
     @Column(name = "raw_payload", nullable = false, columnDefinition = "JSONB")
     private JsonNode rawPayload;
