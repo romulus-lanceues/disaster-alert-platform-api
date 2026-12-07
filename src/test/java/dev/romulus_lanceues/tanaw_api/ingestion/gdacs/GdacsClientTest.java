@@ -5,6 +5,8 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
@@ -69,6 +71,38 @@ class GdacsClientTest {
     }
 
     @Test
+    void fetchesTheSingleLatestEpisodeWithoutFilteringBySource() throws IOException {
+        var feature = JsonMapper.builder().build().readTree(uwanFixture()).path("features").get(0);
+        String path = "/gdacsapi/api/Events/geteventdata";
+        server.createContext(path, exchange -> {
+            try (exchange) {
+                if (!"GET".equals(exchange.getRequestMethod()) || !path.equals(exchange.getRequestURI().getPath())
+                        || !Set.of(exchange.getRequestURI().getRawQuery().split("&"))
+                                .equals(Set.of("eventtype=TC", "eventid=1001234"))) {
+                    exchange.sendResponseHeaders(400, -1);
+                } else {
+                    writeResponse(exchange, 200, feature.toString());
+                }
+            }
+        });
+
+        assertThat(client(Duration.ofSeconds(5)).fetchLatestCyclone(1001234L)).hasValueSatisfying(result ->
+                assertThat(result.properties().episodeId()).isEqualTo(38L));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {204, 404})
+    void treatsAbsentCycloneDetailsAsAnEmptyResult(int status) {
+        server.createContext("/gdacsapi/api/Events/geteventdata", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(status, -1);
+            }
+        });
+
+        assertThat(client(Duration.ofSeconds(5)).fetchLatestCyclone(1001234L)).isEmpty();
+    }
+
+    @Test
     void fetchesHistoricalPagesAndCountsFeaturesBeforeFiltering() throws IOException {
         String firstPage = uwanFixture();
         server.createContext(SEARCH_PATH, exchange -> {
@@ -86,7 +120,7 @@ class GdacsClientTest {
                     writeResponse(exchange, 200, """
                             {"type":"FeatureCollection","features":[
                               {"type":"Feature","properties":{"eventtype":"TC","eventid":1001233,"episodeid":29}},
-                              {"type":"Feature","properties":{"eventtype":"TC","eventid":1001232}}
+                              {"type":"Feature","properties":{"eventtype":"TC","eventid":1001232,"iscurrent":false,"datemodified":"invalid"}}
                             ]}
                             """);
                 } else {
@@ -100,15 +134,9 @@ class GdacsClientTest {
         var second = client.searchCyclones(UWAN_FROM, UWAN_TO, 2, 2);
 
         assertThat(first.upstreamFeatureCount()).isEqualTo(2);
-        assertThat(first.rejectedFeatureCount()).isZero();
-        assertThat(first.features()).singleElement().satisfies(feature -> {
-            assertThat(feature.properties().eventId()).isEqualTo(1001234L);
-            assertThat(feature.properties().episodeId()).isEqualTo(38L);
-        });
+        assertThat(first.eventIds()).containsExactly(1001234L);
         assertThat(second.upstreamFeatureCount()).isEqualTo(2);
-        assertThat(second.rejectedFeatureCount()).isEqualTo(1);
-        assertThat(second.features()).singleElement()
-                .satisfies(feature -> assertThat(feature.properties().eventId()).isEqualTo(1001233L));
+        assertThat(second.eventIds()).containsExactly(1001233L, 1001232L);
     }
 
     @Test
@@ -121,9 +149,25 @@ class GdacsClientTest {
 
         var result = client(Duration.ofSeconds(5)).searchCyclones(UWAN_FROM, UWAN_TO, 3, 2);
 
-        assertThat(result.features()).isEmpty();
+        assertThat(result.eventIds()).isEmpty();
         assertThat(result.upstreamFeatureCount()).isZero();
-        assertThat(result.rejectedFeatureCount()).isZero();
+    }
+
+    @Test
+    void rejectsHistoricalPagesWithAnUnusableCycloneId() {
+        server.createContext(SEARCH_PATH, exchange -> {
+            try (exchange) {
+                writeResponse(exchange, 200, """
+                        {"type":"FeatureCollection","features":[
+                          {"type":"Feature","properties":{"eventtype":"TC","eventid":"invalid"}}
+                        ]}
+                        """);
+            }
+        });
+
+        assertThatThrownBy(() -> client(Duration.ofSeconds(5)).searchCyclones(UWAN_FROM, UWAN_TO, 1, 2))
+                .isInstanceOf(RestClientException.class)
+                .hasMessageContaining("cyclone event ID");
     }
 
     @Test

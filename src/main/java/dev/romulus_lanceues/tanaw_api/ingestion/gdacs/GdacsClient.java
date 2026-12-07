@@ -17,12 +17,13 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 @Component
 @EnableConfigurationProperties(GdacsProperties.class)
 class GdacsClient {
 
-    private static final int MAX_SEARCH_PAGE_SIZE = 100;
+    static final int MAX_SEARCH_PAGE_SIZE = 100;
 
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
@@ -50,7 +51,41 @@ class GdacsClient {
         return readCyclones(body);
     }
 
-    GdacsResponse searchCyclones(LocalDate fromDate, LocalDate toDate, int pageNumber, int pageSize) {
+    Optional<GdacsFeature> fetchLatestCyclone(long eventId) {
+        var response = restClient.get()
+                .uri(builder -> builder.path("/api/Events/geteventdata")
+                        .queryParam("eventtype", "TC")
+                        .queryParam("eventid", eventId)
+                        .build())
+                .retrieve()
+                .onStatus(status -> status.value() == 404, (request, result) -> {})
+                .toEntity(String.class);
+        if (response.getStatusCode().equals(HttpStatus.NOT_FOUND)
+                || response.getStatusCode().equals(HttpStatus.NO_CONTENT)) {
+            return Optional.empty();
+        }
+
+        String body = response.getBody();
+        if (body == null || body.isBlank()) {
+            throw new RestClientException("GDACS did not return the requested cyclone detail");
+        }
+        try {
+            JsonNode node = objectMapper.readTree(body);
+            var properties = node.path("properties");
+            if ("Feature".equals(node.path("type").asString())
+                    && "TC".equals(properties.path("eventtype").asString())
+                    && properties.path("eventid").isIntegralNumber()
+                    && properties.path("eventid").asLong() == eventId
+                    && properties.path("episodeid").isIntegralNumber()) {
+                return Optional.of(readFeature(node));
+            }
+        } catch (JacksonException ex) {
+            throw new RestClientException("GDACS returned invalid cyclone detail data", ex);
+        }
+        throw new RestClientException("GDACS did not return the requested cyclone detail");
+    }
+
+    SearchPage searchCyclones(LocalDate fromDate, LocalDate toDate, int pageNumber, int pageSize) {
         Objects.requireNonNull(fromDate, "fromDate");
         Objects.requireNonNull(toDate, "toDate");
         if (fromDate.isAfter(toDate)) {
@@ -75,30 +110,46 @@ class GdacsClient {
                 .toEntity(String.class);
 
         if (response.getStatusCode().equals(HttpStatus.NO_CONTENT)) {
-            return new GdacsResponse(List.of(), 0, 0);
+            return new SearchPage(List.of(), 0);
         }
-        return readCyclones(response.getBody());
+        var features = readCollectionFeatures(response.getBody());
+        List<Long> eventIds = new ArrayList<>();
+        for (JsonNode feature : features) {
+            var properties = feature.path("properties");
+            var eventType = properties.path("eventtype");
+            if (!eventType.isString() || eventType.asString().isBlank()) {
+                throw new RestClientException("GDACS search result is missing its event type");
+            }
+            if ("TC".equals(eventType.asString())) {
+                var eventId = properties.path("eventid");
+                if (!eventId.isIntegralNumber() || !eventId.canConvertToLong()) {
+                    throw new RestClientException("GDACS search result is missing a valid cyclone event ID");
+                }
+                eventIds.add(eventId.asLong());
+            }
+        }
+        return new SearchPage(List.copyOf(eventIds), features.size());
     }
 
-    private GdacsResponse readCyclones(String body) {
+    private JsonNode readCollectionFeatures(String body) {
         if (body == null || body.isBlank()) {
             throw new RestClientException("GDACS returned a blank response");
         }
 
         try {
-            return parseCyclones(body);
+            var root = objectMapper.readTree(body);
+            var features = root.path("features");
+            if (!"FeatureCollection".equals(root.path("type").asString()) || !features.isArray()) {
+                throw new RestClientException("GDACS response is missing a GeoJSON FeatureCollection");
+            }
+            return features;
         } catch (JacksonException ex) {
             throw new RestClientException("GDACS returned invalid cyclone discovery data", ex);
         }
     }
 
-    private GdacsResponse parseCyclones(String body) {
-        JsonNode root = objectMapper.readTree(body);
-        JsonNode features = root.path("features");
-        if (!"FeatureCollection".equals(root.path("type").asString()) || !features.isArray()) {
-            throw new RestClientException("GDACS response is missing a GeoJSON FeatureCollection");
-        }
-
+    private GdacsResponse readCyclones(String body) {
+        var features = readCollectionFeatures(body);
         List<GdacsFeature> cyclones = new ArrayList<>();
         int rejectedFeatureCount = 0;
         for (JsonNode node : features) {
@@ -120,12 +171,18 @@ class GdacsClient {
             }
 
             try {
-                GdacsFeature feature = objectMapper.treeToValue(node, GdacsFeature.class);
-                cyclones.add(new GdacsFeature(feature.properties(), feature.geometry(), node.toString()));
+                cyclones.add(readFeature(node));
             } catch (JacksonException ex) {
                 rejectedFeatureCount++;
             }
         }
         return new GdacsResponse(List.copyOf(cyclones), features.size(), rejectedFeatureCount);
     }
+
+    private GdacsFeature readFeature(JsonNode node) {
+        GdacsFeature feature = objectMapper.treeToValue(node, GdacsFeature.class);
+        return new GdacsFeature(feature.properties(), feature.geometry(), node.toString());
+    }
+
+    record SearchPage(List<Long> eventIds, int upstreamFeatureCount) {}
 }

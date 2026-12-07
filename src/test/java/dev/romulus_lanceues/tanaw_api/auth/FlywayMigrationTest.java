@@ -3,6 +3,8 @@ package dev.romulus_lanceues.tanaw_api.auth;
 import dev.romulus_lanceues.tanaw_api.config.JpaAuditingTestConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
@@ -15,6 +17,7 @@ import org.testcontainers.utility.DockerImageName;
 
 import org.springframework.dao.DataIntegrityViolationException;
 
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -71,7 +74,9 @@ class FlywayMigrationTest {
                         "notifications",
                         "refresh_token_session",
                         "earthquake",
-                        "notification_endpoints"
+                        "notification_endpoints",
+                        "gdacs_search_checkpoint",
+                        "gdacs_inactive_detail_observation"
                 );
     }
 
@@ -133,11 +138,23 @@ class FlywayMigrationTest {
         );
 
         assertThat(versions)
-                .as("All 19 versioned migrations should have been applied successfully")
+                .as("All 21 versioned migrations should have been applied successfully")
                 .containsExactly(
                         "1", "2", "3", "4", "5", "6",
-                        "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"
+                        "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21"
                 );
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void gdacsSearchCheckpoint_requiresExactlyOneTimestamp(boolean hasBothTimestamps) {
+        OffsetDateTime timestamp = hasBothTimestamps ? OffsetDateTime.parse("2025-11-12T23:55:00Z") : null;
+
+        assertThatThrownBy(() -> jdbcTemplate.update("""
+                INSERT INTO gdacs_search_checkpoint (covered_through, bootstrap_started_at) VALUES (?, ?)
+                """, timestamp, timestamp))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasMessageContaining("gdacs_search_checkpoint_state_check");
     }
 
     @Test

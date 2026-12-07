@@ -17,6 +17,7 @@ public record GdacsFeatureProperties(
         @JsonProperty("datemodified") LocalDateTime dateModified,
         @JsonProperty("alertlevel") String alertLevel,
         @JsonProperty("episodealertlevel") String episodeAlertLevel,
+        @JsonProperty("iscurrent") Boolean current,
         Url url
 ) {
 

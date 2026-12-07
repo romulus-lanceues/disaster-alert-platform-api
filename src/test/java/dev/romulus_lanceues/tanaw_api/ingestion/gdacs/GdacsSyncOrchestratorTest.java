@@ -32,6 +32,7 @@ class GdacsSyncOrchestratorTest {
             properties.forEach(context.getEnvironment().getPropertySources()::addLast);
             context.registerBean(GdacsClient.class, () -> client);
             context.registerBean(GdacsCyclonePersistence.class, () -> mock(GdacsCyclonePersistence.class));
+            context.registerBean(GdacsCatchUp.class, () -> mock(GdacsCatchUp.class));
             context.register(SchedulingConfig.class, GdacsSyncOrchestrator.class);
             context.refresh();
 
@@ -51,7 +52,8 @@ class GdacsSyncOrchestratorTest {
         given(client.fetchRecentCyclones())
                 .willThrow(new ResourceAccessException("Read timed out"))
                 .willReturn(new GdacsResponse(List.of(), 0, 0));
-        var orchestrator = new GdacsSyncOrchestrator(client, mock(GdacsCyclonePersistence.class));
+        var orchestrator = new GdacsSyncOrchestrator(client, mock(GdacsCyclonePersistence.class),
+                mock(GdacsCatchUp.class));
 
         orchestrator.sync();
         then(client).should().fetchRecentCyclones();
