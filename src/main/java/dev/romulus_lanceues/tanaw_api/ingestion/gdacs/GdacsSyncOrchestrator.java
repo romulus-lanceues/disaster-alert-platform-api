@@ -36,7 +36,8 @@ class GdacsSyncOrchestrator {
         try {
             response = client.fetchRecentCyclones();
         } catch (RestClientException ex) {
-            log.warn("GDACS poll failed ({}). Will retry on the next poll.", ex.getClass().getSimpleName());
+            log.warn("GDACS poll failed (exception={}, cause={}). Will retry on the next poll.",
+                    ex.getClass().getSimpleName(), ex.getMostSpecificCause().getClass().getSimpleName());
             return new RecentPoll(Set.of(), false);
         }
 

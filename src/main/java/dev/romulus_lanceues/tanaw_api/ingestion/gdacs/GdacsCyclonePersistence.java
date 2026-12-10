@@ -6,11 +6,26 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.OffsetDateTime;
+
 @Service
 @RequiredArgsConstructor
 class GdacsCyclonePersistence {
 
     private final GdacsCycloneRepository repository;
+
+    @Transactional
+    public void storeGeometry(GdacsGeometryRequest request, GdacsEpisodeGeometry geometry, OffsetDateTime fetchedAt) {
+        // Serialize with episode discovery, then recheck the queued revision after the HTTP request.
+        repository.lockEvent(request.eventId());
+        repository.storeGeometry(request, geometry, fetchedAt);
+    }
+
+    @Transactional
+    public void recordGeometryFailure(GdacsGeometryRequest request, OffsetDateTime attemptedAt) {
+        repository.lockEvent(request.eventId());
+        repository.recordGeometryFailure(request, attemptedAt);
+    }
 
     @Transactional
     public void persist(GdacsFeature feature) {
@@ -35,7 +50,9 @@ class GdacsCyclonePersistence {
         }
         // Keep an inactive observation even if no storm has been created yet.
         repository.lockStorm(properties.eventId()).ifPresentOrElse(stormId -> {
-            repository.recordCurrentObservation(stormId, properties, true);
+            if (repository.recordCurrentObservation(stormId, properties, true)) {
+                repository.advanceEpisodeObservation(stormId, properties);
+            }
             repository.reconcileGeometryEligibility(stormId);
         }, () -> repository.deferInactiveObservation(properties));
     }

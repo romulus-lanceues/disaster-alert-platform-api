@@ -190,7 +190,9 @@ class GdacsCyclonePersistenceTest {
 
         jdbc.update("UPDATE typhoon_episode SET geometry_fetch_pending = FALSE WHERE id = ?", episodeId);
         orchestrator.sync();
-        assertThat(pendingGeometryEpisodes("1001236")).isEmpty();
+        // GDACS can replace the episode geometry while keeping the same URL.
+        assertThat(geometryUrl(episodeId)).isEqualTo(filled.properties().url().geometry());
+        assertThat(pendingGeometryEpisodes("1001236")).containsExactly(38L);
         assertThat(jdbc.queryForObject("SELECT source_modified_at FROM typhoon_episode WHERE id = ?",
                 OffsetDateTime.class, episodeId)).isEqualTo(OffsetDateTime.parse("2026-02-11T16:18:59.037Z"));
         orchestrator.sync();

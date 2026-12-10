@@ -107,7 +107,7 @@ class GdacsCatchUp {
             persistence.persistRecovered(detail.get());
             return true;
         } catch (RestClientException | IllegalArgumentException | DataAccessException | TransactionException ex) {
-            log.warn("Could not recover GDACS storm {} ({}).", eventId, ex.getClass().getSimpleName());
+            log.debug("Could not recover GDACS storm {} ({}).", eventId, ex.getClass().getSimpleName());
             return false;
         }
     }

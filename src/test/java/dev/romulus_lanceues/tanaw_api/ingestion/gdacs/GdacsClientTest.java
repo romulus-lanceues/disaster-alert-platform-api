@@ -11,6 +11,8 @@ import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -18,7 +20,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -30,6 +34,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class GdacsClientTest {
 
     private static final String SEARCH_PATH = "/gdacsapi/api/Events/geteventlist/SEARCH";
+    private static final String GEOMETRY_PATH = "/gdacsapi/api/polygons/getgeometry";
     private static final LocalDate UWAN_FROM = LocalDate.of(2025, 11, 4);
     private static final LocalDate UWAN_TO = LocalDate.of(2025, 11, 13);
 
@@ -260,6 +265,211 @@ class GdacsClientTest {
     }
 
     @Test
+    void retainsUwanGeometryAndSeparatesSourceLabeledForecastAndObservedTracks() throws IOException {
+        String fixture = uwanGeometryFixture();
+        respondWithGeometry(fixture);
+
+        var geometry = client(Duration.ofSeconds(5)).fetchGeometry(geometryRequest(geometryUrl()));
+
+        assertThat(geometry.payload()).isEqualTo(JsonMapper.builder().build().readTree(fixture));
+        assertThat(geometry.forecastTrack()).singleElement().satisfies(feature -> {
+            assertThat(feature.path("properties").path("Class").asString()).isEqualTo("Line_Line_0");
+            assertThat(feature.path("geometry").path("type").asString()).isEqualTo("LineString");
+        });
+        assertThat(geometry.observedTrack()).singleElement().satisfies(feature ->
+                assertThat(feature.path("properties").path("Class").asString()).isEqualTo("Line_Line_3"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "not-json", "{\"type\":\"FeatureCollection\",\"features\":[]}",
+            "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{}}]}"
+    })
+    void rejectsUnusableGeometryPayloads(String body) {
+        respondWithGeometry(body);
+
+        assertThatThrownBy(() -> client(Duration.ofSeconds(5)).fetchGeometry(geometryRequest(geometryUrl())))
+                .isInstanceOf(RestClientException.class);
+    }
+
+    @Test
+    void rejectsGeometryWhenEvenOneFeatureBelongsToAnotherEpisode() throws IOException {
+        var mapper = JsonMapper.builder().build();
+        var payload = mapper.readTree(uwanGeometryFixture());
+        var lastFeatureProperties = (ObjectNode) payload.path("features").get(5).path("properties");
+        lastFeatureProperties.put("episodeid", 20);
+        respondWithGeometry(payload.toString());
+
+        assertThatThrownBy(() -> client(Duration.ofSeconds(5)).fetchGeometry(geometryRequest(geometryUrl())))
+                .isInstanceOf(RestClientException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "null", "{}",
+            "{\"type\":\"LineString\",\"coordinates\":[[120.8,16.3]]}",
+            "{\"type\":\"LineString\",\"coordinates\":[[120.8,16.3],[120.8,16.3]]}",
+            "{\"type\":\"LineString\",\"coordinates\":[[120.8,16.3,\"invalid\"],[121.8,16.4,7]]}",
+            """
+            {"type":"Polygon","coordinates":[[[118.2,18.5],[118.2,18.5],[118.2,18.5],[118.2,18.5]]]}
+            """,
+            """
+            {"type":"Polygon","coordinates":[[[120.1,16.1],[121.2,17.2],[122.3,18.3],[120.1,16.1]]]}
+            """,
+            """
+            {"type":"MultiPolygon","coordinates":[[[[118.2,18.5],[118.2,18.5],[118.2,18.5],[118.2,18.5]]]]}
+            """,
+            """
+            {"type":"Polygon","coordinates":[[[120,16],[121,16],[121,17],[120,16]],
+                                              [[120,16],[121,16],[121,17],[120,16]]]}
+            """,
+            """
+            {"type":"Polygon","coordinates":[[[120,16],[124,20],[120,20],[123,16],[120,16]]]}
+            """,
+            """
+            {"type":"MultiPolygon","coordinates":[[[[120,16],[122,16],[122,18],[120,16]]],
+                                                    [[[121,16],[123,16],[123,18],[121,16]]]]}
+            """
+    })
+    void rejectsAnEpisodeCollectionWithoutAnyUsableGeometry(String geometry) throws IOException {
+        var mapper = JsonMapper.builder().build();
+        var payload = (ObjectNode) mapper.readTree(uwanGeometryFixture());
+        var feature = (ObjectNode) payload.path("features").get(1);
+        if ("null".equals(geometry)) {
+            feature.remove("geometry");
+        } else {
+            feature.set("geometry", mapper.readTree(geometry));
+        }
+        payload.putArray("features").add(feature);
+        respondWithGeometry(payload.toString());
+
+        assertThatThrownBy(() -> client(Duration.ofSeconds(5)).fetchGeometry(geometryRequest(geometryUrl())))
+                .isInstanceOf(RestClientException.class)
+                .hasMessageContaining("no usable episode geometry");
+    }
+
+    @Test
+    void preservesInvalidPolygonsAsRawEvidenceAlongsideAUsablePolygon() throws IOException {
+        var mapper = JsonMapper.builder().build();
+        var payload = (ObjectNode) mapper.readTree(uwanGeometryFixture());
+        var usablePolygon = (ObjectNode) payload.path("features").get(5);
+        var collapsedPolygon = usablePolygon.deepCopy();
+        ((ObjectNode) collapsedPolygon.path("geometry")).set("coordinates",
+                mapper.readTree("[[[118.2,18.5],[118.2,18.5],[118.2,18.5],[118.2,18.5]]]"));
+        var coincidentHole = usablePolygon.deepCopy();
+        ((ObjectNode) coincidentHole.path("geometry")).set("coordinates", mapper.readTree("""
+                [[[120,16],[121,16],[121,17],[120,16]],[[120,16],[121,16],[121,17],[120,16]]]
+                """));
+        payload.putArray("features").add(usablePolygon).add(collapsedPolygon).add(coincidentHole);
+        respondWithGeometry(payload.toString());
+
+        var geometry = client(Duration.ofSeconds(5)).fetchGeometry(geometryRequest(geometryUrl()));
+
+        assertThat(geometry.payload()).isEqualTo(payload);
+    }
+
+    @Test
+    void rejectsAnOlderGeometryResponseForTheSameEpisode() throws IOException {
+        respondWithGeometry(uwanGeometryFixture());
+        var request = new GdacsGeometryRequest(UUID.randomUUID(), 1001234, 19, "JTWC", geometryUrl(),
+                OffsetDateTime.parse("2026-02-11T15:30:00Z"));
+
+        assertThatThrownBy(() -> client(Duration.ofSeconds(5)).fetchGeometry(request))
+                .isInstanceOf(RestClientException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "not-a-date", "2026-02-11T15:30:00"})
+    void rejectsGeometryWhenOneFeatureCannotBeTiedToTheRequestedRevision(String dateModified) throws IOException {
+        var payload = JsonMapper.builder().build().readTree(uwanGeometryFixture());
+        var properties = (ObjectNode) payload.path("features").get(1).path("properties");
+        if (dateModified.isEmpty()) {
+            properties.remove("datemodified");
+        } else {
+            properties.put("datemodified", dateModified);
+        }
+        respondWithGeometry(payload.toString());
+
+        assertThatThrownBy(() -> client(Duration.ofSeconds(5)).fetchGeometry(geometryRequest(geometryUrl())))
+                .isInstanceOf(RestClientException.class);
+    }
+
+    @Test
+    void retainsAmbiguousOrMalformedTracksWithoutClassifyingThem() throws IOException {
+        var payload = JsonMapper.builder().build().readTree(uwanGeometryFixture());
+        var features = payload.path("features");
+        var forecastProperties = (ObjectNode) features.get(1).path("properties");
+        forecastProperties.put("forecast", "true");
+        var observedCoordinates = (ArrayNode) features.get(2).path("geometry").path("coordinates");
+        observedCoordinates.remove(1);
+        respondWithGeometry(payload.toString());
+
+        var geometry = client(Duration.ofSeconds(5)).fetchGeometry(geometryRequest(geometryUrl()));
+
+        assertThat(geometry.payload()).isEqualTo(payload);
+        assertThat(geometry.forecastTrack()).isEmpty();
+        assertThat(geometry.observedTrack()).isEmpty();
+    }
+
+    @Test
+    void preservesBadTracksAsRawEvidenceAndClassifiesAValidThreeDimensionalLine() throws IOException {
+        var mapper = JsonMapper.builder().build();
+        var payload = mapper.readTree(uwanGeometryFixture());
+        var features = payload.path("features");
+        var forecastGeometry = (ObjectNode) features.get(1).path("geometry");
+        forecastGeometry.set("coordinates", mapper.readTree("[[120.8,16.3,10],[120.8,16.3,10],[121.8,16.4,20]]"));
+        var observedGeometry = (ObjectNode) features.get(2).path("geometry");
+        observedGeometry.set("coordinates", mapper.readTree("[[120.8,16.3],[120.8,16.3]]"));
+        respondWithGeometry(payload.toString());
+
+        var geometry = client(Duration.ofSeconds(5)).fetchGeometry(geometryRequest(geometryUrl()));
+
+        assertThat(geometry.payload()).isEqualTo(payload);
+        assertThat(geometry.forecastTrack()).containsExactly(features.get(1));
+        assertThat(geometry.observedTrack()).isEmpty();
+    }
+
+    @Test
+    void rejectsAStoredUrlWithTwoEpisodeParametersBeforeFetching() {
+        var received = new CountDownLatch(1);
+        server.createContext(GEOMETRY_PATH, exchange -> {
+            try (exchange) {
+                received.countDown();
+                exchange.sendResponseHeaders(500, -1);
+            }
+        });
+
+        assertThatThrownBy(() -> client(Duration.ofSeconds(5))
+                .fetchGeometry(geometryRequest(geometryUrl() + "&episodeid=20")))
+                .isInstanceOf(RestClientException.class);
+        assertThat(received.getCount()).isEqualTo(1);
+    }
+
+    @Test
+    void timesOutWhenTheGeometryResponseBodyStalls() throws IOException {
+        var releaseResponse = new CountDownLatch(1);
+        byte[] body = uwanGeometryFixture().getBytes(StandardCharsets.UTF_8);
+        server.createContext(GEOMETRY_PATH, exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body, 0, 1);
+                exchange.getResponseBody().flush();
+                releaseResponse.await(5, TimeUnit.SECONDS);
+                exchange.getResponseBody().write(body, 1, body.length - 1);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        try {
+            assertThatThrownBy(() -> client(Duration.ofSeconds(1)).fetchGeometry(geometryRequest(geometryUrl())))
+                    .isInstanceOf(ResourceAccessException.class);
+        } finally {
+            releaseResponse.countDown();
+        }
+    }
+
+    @Test
     void timesOutWhileWaitingForTheResponse() {
         var releaseResponse = new CountDownLatch(1);
         server.createContext("/gdacsapi/api/Events/geteventlist/events4app", exchange -> {
@@ -289,6 +499,36 @@ class GdacsClientTest {
         try (var stream = getClass().getResourceAsStream("/gdacs/uwan-event-list.json")) {
             return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
         }
+    }
+
+    private String uwanGeometryFixture() throws IOException {
+        try (var stream = getClass().getResourceAsStream("/gdacs/uwan-episode-19-geometry.json")) {
+            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private String geometryUrl() {
+        return "http://127.0.0.1:" + server.getAddress().getPort() + GEOMETRY_PATH
+                + "?eventtype=TC&eventid=1001234&episodeid=19";
+    }
+
+    private GdacsGeometryRequest geometryRequest(String url) {
+        return new GdacsGeometryRequest(UUID.randomUUID(), 1001234, 19, "JTWC", url,
+                OffsetDateTime.parse("2026-02-11T15:18:59.037Z"));
+    }
+
+    private void respondWithGeometry(String body) {
+        server.createContext(GEOMETRY_PATH, exchange -> {
+            try (exchange) {
+                if (!"GET".equals(exchange.getRequestMethod())
+                        || !Set.of(exchange.getRequestURI().getRawQuery().split("&"))
+                        .equals(Set.of("eventtype=TC", "eventid=1001234", "episodeid=19"))) {
+                    exchange.sendResponseHeaders(400, -1);
+                    return;
+                }
+                writeResponse(exchange, 200, body);
+            }
+        });
     }
 
     private void respond(int status, String body) {

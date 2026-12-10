@@ -7,6 +7,7 @@ import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.sql.Types;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -25,7 +26,87 @@ class GdacsCycloneRepository {
                         OR (upstream_source = :upstreamSource AND last_observed_modified_at > :modifiedAt))))
             """;
 
+    private static final String PENDING_GEOMETRY_REVISION = """
+            id = :id AND geometry_fetch_pending AND geometry_url = :url
+                AND source_modified_at IS NOT DISTINCT FROM :modifiedAt
+            """;
+
     private final NamedParameterJdbcTemplate jdbc;
+
+    Optional<StoredEpisodeGeometry> findEpisodeGeometry(long eventId, long episodeId, String upstreamSource) {
+        return jdbc.query("""
+                SELECT episode.id, episode.disaster_event_id, episode.geometry_payload::text AS geometry_payload,
+                    episode.geometry_fetch_pending, episode.geometry_fetched_at, episode.geometry_source_url,
+                    episode.geometry_source_modified_at, episode.last_observed_modified_at,
+                    episode.geometry_source_modified_at IS NOT NULL
+                        AND episode.geometry_source_modified_at = episode.last_observed_modified_at
+                        AND episode.geometry_source_url = episode.geometry_url AS matches_latest_observation
+                FROM disaster_events event
+                JOIN typhoon_episode episode ON episode.disaster_event_id = event.id
+                WHERE event.source = 'GDACS' AND event.disaster_type = 'TYPHOON'
+                    AND event.external_id = :externalId AND episode.gdacs_episode_id = :episodeId
+                    AND episode.upstream_source = :upstreamSource
+                """, new MapSqlParameterSource("externalId", Long.toString(eventId))
+                .addValue("episodeId", episodeId).addValue("upstreamSource", upstreamSource),
+                (rs, row) -> new StoredEpisodeGeometry(rs.getObject("disaster_event_id", UUID.class),
+                        rs.getString("geometry_payload"), rs.getBoolean("geometry_fetch_pending"),
+                        rs.getObject("geometry_fetched_at", OffsetDateTime.class),
+                        rs.getObject("last_observed_modified_at", OffsetDateTime.class),
+                        rs.getBoolean("matches_latest_observation"),
+                        new GdacsGeometryRequest(rs.getObject("id", UUID.class), eventId, episodeId, upstreamSource,
+                                rs.getString("geometry_source_url"),
+                                rs.getObject("geometry_source_modified_at", OffsetDateTime.class))))
+                .stream().findFirst();
+    }
+
+    record StoredEpisodeGeometry(UUID disasterEventId, String payload, boolean fetchPending, OffsetDateTime fetchedAt,
+                                 OffsetDateTime lastObservedModifiedAt, boolean matchesLatestObservation,
+                                 GdacsGeometryRequest savedRevision) {}
+
+    List<GdacsGeometryRequest> findPendingGeometry(int limit) {
+        return jdbc.query("""
+                SELECT episode.id, event.external_id, episode.gdacs_episode_id, episode.upstream_source,
+                    episode.geometry_url, episode.source_modified_at
+                FROM typhoon_episode episode
+                JOIN disaster_events event ON event.id = episode.disaster_event_id
+                WHERE episode.geometry_fetch_pending AND event.source = 'GDACS'
+                ORDER BY episode.geometry_attempted_at ASC NULLS FIRST, episode.id
+                LIMIT :limit
+                """, new MapSqlParameterSource("limit", limit), (rs, row) -> new GdacsGeometryRequest(
+                rs.getObject("id", UUID.class), Long.parseLong(rs.getString("external_id")),
+                rs.getLong("gdacs_episode_id"), rs.getString("upstream_source"), rs.getString("geometry_url"),
+                rs.getObject("source_modified_at", OffsetDateTime.class)));
+    }
+
+    boolean isGeometryPending(GdacsGeometryRequest request) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM typhoon_episode WHERE %s)
+                """.formatted(PENDING_GEOMETRY_REVISION), geometryRevision(request), Boolean.class));
+    }
+
+    void storeGeometry(GdacsGeometryRequest request, GdacsEpisodeGeometry geometry, OffsetDateTime fetchedAt) {
+        jdbc.update("""
+                UPDATE typhoon_episode SET geometry_payload = CAST(:payload AS JSONB),
+                    geometry_fetched_at = :at, geometry_source_url = :url,
+                    geometry_source_modified_at = :modifiedAt, geometry_attempted_at = :at,
+                    geometry_fetch_pending = FALSE
+                WHERE %s
+                """.formatted(PENDING_GEOMETRY_REVISION), geometryRevision(request)
+                .addValue("at", fetchedAt).addValue("payload", geometry.payload().toString()));
+    }
+
+    void recordGeometryFailure(GdacsGeometryRequest request, OffsetDateTime attemptedAt) {
+        jdbc.update("""
+                UPDATE typhoon_episode SET geometry_attempted_at = :at
+                WHERE %s
+                """.formatted(PENDING_GEOMETRY_REVISION), geometryRevision(request).addValue("at", attemptedAt));
+    }
+
+    private MapSqlParameterSource geometryRevision(GdacsGeometryRequest request) {
+        return new MapSqlParameterSource("id", request.episodeId())
+                .addValue("url", request.url())
+                .addValue("modifiedAt", request.sourceModifiedAt(), Types.TIMESTAMP_WITH_TIMEZONE);
+    }
 
     List<Long> findPotentiallyActiveStorms() {
         return jdbc.query("""
@@ -211,24 +292,33 @@ class GdacsCycloneRepository {
                         last_observed_modified_at = GREATEST(typhoon_episode.last_observed_modified_at,
                             EXCLUDED.last_observed_modified_at),
                         geometry_url = EXCLUDED.geometry_url,
-                        geometry_fetch_pending = typhoon_episode.geometry_fetch_pending
-                            OR typhoon_episode.geometry_url IS DISTINCT FROM EXCLUDED.geometry_url,
+                        geometry_fetch_pending = TRUE,
+                        geometry_attempted_at = NULL,
                         raw_payload = EXCLUDED.raw_payload
                     WHERE EXCLUDED.geometry_url IS NOT NULL
                         AND (typhoon_episode.source_modified_at IS NULL
                             OR typhoon_episode.source_modified_at < EXCLUDED.source_modified_at
                             OR (typhoon_episode.source_modified_at = EXCLUDED.source_modified_at
-                                AND NOT COALESCE(typhoon_episode.geometry_url ~ '[^[:space:]]', FALSE)))
+                                 AND (NOT COALESCE(typhoon_episode.geometry_url ~ '[^[:space:]]', FALSE)
+                                     -- Recover a failed same-revision URL while keeping completed work stable.
+                                     OR (typhoon_episode.geometry_url <> EXCLUDED.geometry_url
+                                         AND typhoon_episode.geometry_attempted_at IS NOT NULL
+                                         AND (typhoon_episode.geometry_fetch_pending
+                                             OR typhoon_episode.geometry_fetch_paused)))))
                 """, parameters);
         if (stored == 0) {
             // A geometry-less revision advances observation time without replacing the stored payload.
-            jdbc.update("""
-                    UPDATE typhoon_episode SET last_observed_modified_at = :sourceModifiedAt
-                    WHERE disaster_event_id = :stormId AND gdacs_episode_id = :episodeId
-                      AND upstream_source = :upstreamSource
-                      AND (last_observed_modified_at IS NULL OR last_observed_modified_at < :sourceModifiedAt)
-                    """, parameters);
+            advanceEpisodeObservation(stormId, properties);
         }
+    }
+
+    void advanceEpisodeObservation(UUID stormId, GdacsFeatureProperties properties) {
+        jdbc.update("""
+                UPDATE typhoon_episode SET last_observed_modified_at = :modifiedAt
+                WHERE disaster_event_id = :stormId AND gdacs_episode_id = :episodeId
+                  AND upstream_source = :upstreamSource
+                  AND (last_observed_modified_at IS NULL OR last_observed_modified_at < :modifiedAt)
+                """, episodeRevision(properties).addValue("stormId", stormId));
     }
 
     boolean isSuperseded(UUID stormId, GdacsFeatureProperties properties) {
@@ -248,10 +338,10 @@ class GdacsCycloneRepository {
                 Boolean.class));
     }
 
-    void recordCurrentObservation(UUID stormId, GdacsFeatureProperties properties, boolean fromDetail) {
+    boolean recordCurrentObservation(UUID stormId, GdacsFeatureProperties properties, boolean fromDetail) {
         // GDACS can reuse a timestamp for different episodes and for live and detail responses.
         // Order by episode first and prefer a detail response over the cached live feed on an exact tie.
-        jdbc.update("""
+        return jdbc.update("""
                 UPDATE typhoon SET gdacs_current = :currentStatus,
                     gdacs_status_episode_id = :episodeId, gdacs_status_source = :upstreamSource,
                     gdacs_status_modified_at = :modifiedAt, gdacs_status_from_detail = :fromDetail
@@ -271,7 +361,7 @@ class GdacsCycloneRepository {
                 """.formatted(SUPERSEDING_EPISODE), episodeRevision(properties)
                 .addValue("stormId", stormId)
                 .addValue("currentStatus", properties.current())
-                .addValue("fromDetail", fromDetail));
+                .addValue("fromDetail", fromDetail)) > 0;
     }
 
     private MapSqlParameterSource episodeRevision(GdacsFeatureProperties properties) {

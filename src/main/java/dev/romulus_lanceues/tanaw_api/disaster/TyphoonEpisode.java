@@ -50,6 +50,19 @@ public class TyphoonEpisode {
     private boolean geometryFetchPending;
 
     @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "geometry_payload", columnDefinition = "JSONB")
+    private JsonNode geometryPayload;
+
+    @Column(name = "geometry_fetched_at")
+    private Instant geometryFetchedAt;
+
+    @Column(name = "geometry_source_url", columnDefinition = "TEXT")
+    private String geometrySourceUrl;
+
+    @Column(name = "geometry_source_modified_at")
+    private Instant geometrySourceModifiedAt;
+
+    @JdbcTypeCode(SqlTypes.JSON)
     @Column(name = "raw_payload", nullable = false, columnDefinition = "JSONB")
     private JsonNode rawPayload;
 }

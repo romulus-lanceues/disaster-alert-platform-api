@@ -8,10 +8,12 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.util.UriComponentsBuilder;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -24,15 +26,19 @@ import java.util.Optional;
 class GdacsClient {
 
     static final int MAX_SEARCH_PAGE_SIZE = 100;
+    private static final int MAX_GEOMETRY_RESPONSE_BYTES = 8 * 1024 * 1024;
 
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
+    private final URI baseUrl;
 
     GdacsClient(ObjectMapper objectMapper, GdacsProperties properties) {
         this.objectMapper = objectMapper;
+        this.baseUrl = URI.create(properties.baseUrl());
 
         HttpClient httpClient = HttpClient.newBuilder()
                 .connectTimeout(properties.connectTimeout())
+                .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
         JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(httpClient);
         requestFactory.setReadTimeout(properties.readTimeout());
@@ -41,6 +47,66 @@ class GdacsClient {
                 .baseUrl(properties.baseUrl())
                 .requestFactory(requestFactory)
                 .build();
+    }
+
+    GdacsEpisodeGeometry fetchGeometry(GdacsGeometryRequest request) {
+        return restClient.get()
+                .uri(geometryUri(request))
+                .exchange((httpRequest, response) -> {
+                    if (!response.getStatusCode().is2xxSuccessful()) {
+                        throw new RestClientException("GDACS did not return the requested episode geometry");
+                    }
+                    byte[] body = response.getBody().readNBytes(MAX_GEOMETRY_RESPONSE_BYTES + 1);
+                    if (body.length > MAX_GEOMETRY_RESPONSE_BYTES) {
+                        throw new RestClientException("GDACS episode geometry exceeds the response size limit");
+                    }
+                    try {
+                        return GdacsEpisodeGeometry.parse(objectMapper.readTree(body), request);
+                    } catch (JacksonException ex) {
+                        throw new RestClientException("GDACS returned invalid episode geometry", ex);
+                    }
+                });
+    }
+
+    private URI geometryUri(GdacsGeometryRequest request) {
+        URI uri;
+        try {
+            uri = URI.create(request.url());
+        } catch (IllegalArgumentException ex) {
+            throw new RestClientException("GDACS supplied an invalid episode geometry URL");
+        }
+        if (uri.getScheme() == null || uri.getHost() == null
+                || uri.getRawUserInfo() != null || uri.getRawFragment() != null
+                || !isGeometryEndpoint(uri)) {
+            throw new RestClientException("GDACS supplied an unrecognized episode geometry endpoint");
+        }
+
+        var query = UriComponentsBuilder.fromUri(uri).build().getQueryParams();
+        if (!List.of("TC").equals(query.get("eventtype"))
+                || !List.of(Long.toString(request.eventId())).equals(query.get("eventid"))
+                || !List.of(Long.toString(request.gdacsEpisodeId())).equals(query.get("episodeid"))) {
+            throw new RestClientException("GDACS geometry URL does not identify the requested cyclone episode");
+        }
+        return uri;
+    }
+
+    private boolean isGeometryEndpoint(URI uri) {
+        String path = uri.getRawPath();
+        boolean official = "https".equalsIgnoreCase(uri.getScheme()) && effectivePort(uri) == 443
+                && ("www.gdacs.org".equalsIgnoreCase(uri.getHost()) || "gdacs.org".equalsIgnoreCase(uri.getHost()))
+                && "/gdacsapi/api/polygons/getgeometry".equalsIgnoreCase(path);
+        String configuredPath = baseUrl.getRawPath().replaceFirst("/+$", "");
+        return official || (uri.getScheme().equalsIgnoreCase(baseUrl.getScheme())
+                && uri.getHost().equalsIgnoreCase(baseUrl.getHost())
+                && effectivePort(uri) == effectivePort(baseUrl)
+                && (configuredPath + "/api/polygons/getgeometry").equalsIgnoreCase(path));
+    }
+
+    private int effectivePort(URI uri) {
+        if (uri.getPort() >= 0) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
     }
 
     GdacsResponse fetchRecentCyclones() {

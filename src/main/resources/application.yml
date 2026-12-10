@@ -101,7 +101,8 @@ gdacs:
   poll-interval: PT15M
   connect-timeout: PT5S
   read-timeout: PT20S
-
+  geometry-poll-interval: PT2M
+  geometry-initial-delay: PT4M
 alert:
   matching:
     batch-size: 200
