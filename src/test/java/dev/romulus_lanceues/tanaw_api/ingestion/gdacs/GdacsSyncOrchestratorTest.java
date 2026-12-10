@@ -24,7 +24,7 @@ import static org.mockito.Mockito.times;
 class GdacsSyncOrchestratorTest {
 
     @Test
-    void schedulesFirstPollAfterThreeMinutesAndLaterPollsAfterFifteenMinutes() throws IOException {
+    void schedulesFirstPollAfterThreeMinutesAndLaterPollsAfterFiveMinutes() throws IOException {
         var client = mock(GdacsClient.class);
         var properties = new YamlPropertySourceLoader().load("application", new ClassPathResource("application.yml"));
 
@@ -39,7 +39,7 @@ class GdacsSyncOrchestratorTest {
             var scheduler = context.getBean(ScheduledAnnotationBeanPostProcessor.class);
             assertThat(scheduler.getScheduledTasks()).singleElement().satisfies(task ->
                     assertThat(task.getTask()).isInstanceOfSatisfying(FixedDelayTask.class, fixedDelay -> {
-                        assertThat(fixedDelay.getIntervalDuration()).isEqualTo(Duration.ofMinutes(15));
+                        assertThat(fixedDelay.getIntervalDuration()).isEqualTo(Duration.ofMinutes(5));
                         assertThat(fixedDelay.getInitialDelayDuration()).isEqualTo(Duration.ofMinutes(3));
                     }));
             then(client).shouldHaveNoInteractions();

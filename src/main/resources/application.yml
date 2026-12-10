@@ -98,7 +98,7 @@ usgs:
 gdacs:
   base-url: https://www.gdacs.org/gdacsapi
   initial-delay: PT3M
-  poll-interval: PT15M
+  poll-interval: PT5M
   connect-timeout: PT5S
   read-timeout: PT20S
   geometry-poll-interval: PT2M
