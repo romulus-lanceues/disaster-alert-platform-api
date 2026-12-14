@@ -28,11 +28,11 @@ class GdacsEpisodeGeometryService {
         var revision = episode.savedRevision();
         var geometry = readStoredGeometry(episode);
 
-        // GeoJSON track labels are available for display, but do not give valid times for the positions.
         return new GdacsEpisodeGeometryResponse(episode.disasterEventId(), eventId, episodeId, upstreamSource,
                 episode.fetchPending(), toInstant(episode.fetchedAt()), toInstant(revision.sourceModifiedAt()),
                 toInstant(episode.lastObservedModifiedAt()), geometry != null && episode.matchesLatestObservation(),
-                false, geometry == null ? List.of() : geometry.observedTrack(),
+                geometry != null && episode.timedForecastPayload() != null,
+                geometry == null ? List.of() : geometry.observedTrack(),
                 geometry == null ? List.of() : geometry.forecastTrack());
     }
 

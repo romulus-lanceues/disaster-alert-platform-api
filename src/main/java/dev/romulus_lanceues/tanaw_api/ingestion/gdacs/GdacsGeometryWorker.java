@@ -7,6 +7,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.TransactionException;
 import org.springframework.web.client.RestClientException;
+import tools.jackson.core.JacksonException;
 
 import java.time.Clock;
 import java.time.OffsetDateTime;
@@ -36,6 +37,28 @@ class GdacsGeometryWorker {
                         request.eventId(), request.gdacsEpisodeId(), ex.getClass().getSimpleName());
             }
         }
+        for (var request : repository.findDueBulletins(OffsetDateTime.now(clock), BATCH_SIZE)) {
+            try {
+                var geometry = persistence.prepareBulletinRetry(request, OffsetDateTime.now(clock));
+                if (geometry != null) {
+                    var forecast = fetchBulletin(request, geometry);
+                    persistence.storeRetriedBulletin(request, geometry, forecast, OffsetDateTime.now(clock));
+                }
+            } catch (DataAccessException | TransactionException | RestClientException | JacksonException ex) {
+                log.warn("Could not retry GDACS bulletin for storm {}, episode {} ({}).",
+                        request.eventId(), request.gdacsEpisodeId(), ex.getClass().getSimpleName());
+            }
+        }
+    }
+
+    private GdacsTimedForecast fetchBulletin(GdacsGeometryRequest request, GdacsEpisodeGeometry geometry) {
+        try {
+            return client.fetchTimedForecast(request, geometry).orElse(null);
+        } catch (RestClientException ex) {
+            log.warn("Could not fetch the GDACS bulletin for storm {}, episode {} ({}).",
+                    request.eventId(), request.gdacsEpisodeId(), ex.getClass().getSimpleName());
+            return null;
+        }
     }
 
     private void fetch(GdacsGeometryRequest request) {
@@ -49,8 +72,9 @@ class GdacsGeometryWorker {
                     ex.getMostSpecificCause().getClass().getSimpleName());
             return;
         }
+        var forecast = fetchBulletin(request, geometry);
         try {
-            persistence.storeGeometry(request, geometry, OffsetDateTime.now(clock));
+            persistence.storeGeometry(request, geometry, forecast, OffsetDateTime.now(clock));
         } catch (DataAccessException | TransactionException ex) {
             log.warn("Could not store GDACS geometry for storm {}, episode {} ({}).",
                     request.eventId(), request.gdacsEpisodeId(), ex.getClass().getSimpleName());

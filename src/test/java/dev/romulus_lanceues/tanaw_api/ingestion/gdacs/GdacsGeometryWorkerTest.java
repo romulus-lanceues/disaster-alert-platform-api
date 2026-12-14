@@ -27,12 +27,16 @@ import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +61,7 @@ class GdacsGeometryWorkerTest {
     private static final long FIRST_EPISODE = 19;
     private static final long NEXT_EPISODE = 20;
     private static final OffsetDateTime FETCH_TIME = OffsetDateTime.parse("2026-02-11T16:00:00Z");
+    private static final OffsetDateTime REPLAY_TIME = OffsetDateTime.parse("2025-11-08T18:05:00Z");
     private static final JsonMapper MAPPER = JsonMapper.builder().findAndAddModules().build();
 
     @Container
@@ -83,6 +88,100 @@ class GdacsGeometryWorkerTest {
     void clearStorms() {
         jdbc.update("DELETE FROM disaster_events WHERE source = 'GDACS' AND external_id IN (?, ?)",
                 Long.toString(EVENT_ID), Long.toString(ANOTHER_EVENT_ID));
+        jdbc.update("DELETE FROM users WHERE email = 'gdacs-observation@example.com'");
+        jdbc.update("DELETE FROM geographic_areas WHERE psgc_code = '9999999999'");
+    }
+
+    @Test
+    void recordsTheClosestForecastSegmentOnceAfterAnInterruptedFetch() throws IOException {
+        UUID ruleId = saveObservationRule();
+        var episode = episode(FIRST_EPISODE);
+        var geometry = new GdacsEpisodeGeometry(geometryPayload(), List.of(), List.of());
+        given(client.fetchGeometry(any()))
+                .willThrow(new ResourceAccessException("interrupted fetch")).willReturn(geometry);
+        given(client.fetchTimedForecast(any(), any())).willReturn(Optional.of(timedForecast()));
+        persistence.persist(episode);
+
+        workerAt(REPLAY_TIME).fetchPending();
+        var restartedWorker = workerAt(REPLAY_TIME.plusMinutes(1));
+        restartedWorker.fetchPending();
+        persistence.persist(episode);
+        restartedWorker.fetchPending();
+
+        var decision = jdbc.queryForMap("""
+                SELECT alert_rule_id, observation_kind, radius_meters, lead_seconds,
+                    ST_AsText(segment::geometry) AS track, distance_meters
+                FROM gdacs_forecast_observation
+                """);
+        assertThat(decision).containsEntry("alert_rule_id", ruleId)
+                .containsEntry("observation_kind", "ADVISORY")
+                .containsEntry("radius_meters", 300000.0)
+                .containsEntry("lead_seconds", 12 * 3600.0 - 6 * 60)
+                .containsEntry("track", "LINESTRING(123.5 14.9,120.8 16.3)")
+                .containsEntry("distance_meters", 0.0);
+        assertThat(jdbc.queryForObject("SELECT forecast_issued_at FROM gdacs_forecast_observation",
+                OffsetDateTime.class)).isEqualTo(REPLAY_TIME.minusMinutes(5));
+        assertThat(jdbc.queryForObject("SELECT segment_start_at FROM gdacs_forecast_observation",
+                OffsetDateTime.class)).isEqualTo(REPLAY_TIME.minusMinutes(5).plusHours(12));
+        assertThat(jdbc.queryForObject("SELECT segment_end_at FROM gdacs_forecast_observation",
+                OffsetDateTime.class)).isEqualTo(REPLAY_TIME.minusMinutes(5).plusHours(24));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM alerts", Long.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM notifications", Long.class)).isZero();
+    }
+
+    @Test
+    void savesOlderGeometryWithoutMatchingAfterANewerObservationArrivesWithoutAUrl() throws IOException {
+        saveObservationRule();
+        var newer = episode(EVENT_ID, FIRST_EPISODE, "2026-02-11T15:30:00");
+        var newerPayload = (ObjectNode) MAPPER.readTree(newer.rawPayload());
+        ((ObjectNode) newerPayload.path("properties").path("url")).remove("geometry");
+        var updated = new GdacsFeature(MAPPER.treeToValue(newerPayload, GdacsFeature.class).properties(),
+                newer.geometry(), newerPayload.toString());
+        var geometry = new GdacsEpisodeGeometry(geometryPayload(), List.of(), List.of());
+        persistence.persist(episode(FIRST_EPISODE));
+        given(client.fetchGeometry(any())).willAnswer(call -> {
+            persistence.persist(updated);
+            return geometry;
+        });
+        given(client.fetchTimedForecast(any(), any())).willReturn(Optional.of(timedForecast()));
+
+        workerAt(REPLAY_TIME).fetchPending();
+
+        var saved = repository.findEpisodeGeometry(EVENT_ID, FIRST_EPISODE, "JTWC").orElseThrow();
+        assertThat(saved.payload()).isNotNull();
+        assertThat(saved.matchesLatestObservation()).isFalse();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gdacs_forecast_observation", Long.class)).isZero();
+    }
+
+    @Test
+    void savesVerifiedTimesWithGeometryAndClearsThemWhenAReplacementBulletinIsUnavailable() throws IOException {
+        var forecast = timedForecast();
+        given(client.fetchGeometry(any())).willAnswer(call -> {
+            GdacsGeometryRequest request = call.getArgument(0);
+            var payload = geometryPayload();
+            for (JsonNode feature : payload.path("features")) {
+                ((ObjectNode) feature.path("properties")).put("datemodified",
+                        request.sourceModifiedAt().toLocalDateTime().toString());
+            }
+            return GdacsEpisodeGeometry.parse(payload, request);
+        });
+        given(client.fetchTimedForecast(any(), any())).willReturn(Optional.of(forecast)).willReturn(Optional.empty());
+        persistence.persist(episode(FIRST_EPISODE));
+
+        workerAt(FETCH_TIME).fetchPending();
+
+        var saved = repository.findEpisodeGeometry(EVENT_ID, FIRST_EPISODE, "JTWC").orElseThrow();
+        assertThat(MAPPER.readValue(saved.timedForecastPayload(), GdacsTimedForecast.class)).isEqualTo(forecast);
+        assertThat(forecast.positions().getFirst().validAt()).isEqualTo(Instant.parse("2025-11-09T06:00:00Z"));
+
+        persistence.persist(episode(EVENT_ID, FIRST_EPISODE, "2026-02-11T15:30:00"));
+        workerAt(FETCH_TIME.plusMinutes(1)).fetchPending();
+
+        var replacement = repository.findEpisodeGeometry(EVENT_ID, FIRST_EPISODE, "JTWC").orElseThrow();
+        assertThat(replacement.payload()).isNotNull();
+        assertThat(replacement.matchesLatestObservation()).isTrue();
+        assertThat(replacement.fetchPending()).isFalse();
+        assertThat(replacement.timedForecastPayload()).isNull();
     }
 
     @Test
@@ -126,6 +225,8 @@ class GdacsGeometryWorkerTest {
     @ParameterizedTest
     @ValueSource(longs = {FIRST_EPISODE, NEXT_EPISODE})
     void discardsAnInFlightResponseIfANewerRevisionCommitsDuringTheFetch(long revisedEpisodeId) throws Exception {
+        saveObservationRule();
+        given(client.fetchTimedForecast(any(), any())).willReturn(Optional.of(timedForecast()));
         var payload = geometryPayload();
         var oldEpisode = episode(FIRST_EPISODE);
         var newEpisode = episode(EVENT_ID, revisedEpisodeId, "2026-02-11T15:30:00");
@@ -141,7 +242,7 @@ class GdacsGeometryWorkerTest {
         persistence.persist(oldEpisode);
 
         try (var workerThread = Executors.newSingleThreadExecutor()) {
-            var fetch = workerThread.submit(workerAt(FETCH_TIME)::fetchPending);
+            var fetch = workerThread.submit(workerAt(REPLAY_TIME)::fetchPending);
             try {
                 assertThat(requestArrived.await(10, TimeUnit.SECONDS)).isTrue();
                 persistence.persist(newEpisode);
@@ -154,6 +255,7 @@ class GdacsGeometryWorkerTest {
         assertThat(storedPayload(FIRST_EPISODE)).isNull();
         assertThat(pending(revisedEpisodeId)).isTrue();
         assertThat(storedPayload(revisedEpisodeId)).isNull();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gdacs_forecast_observation", Long.class)).isZero();
         if (revisedEpisodeId != FIRST_EPISODE) {
             assertThat(pending(FIRST_EPISODE)).isFalse();
         }
@@ -327,6 +429,208 @@ class GdacsGeometryWorkerTest {
         return new GdacsGeometryWorker(client, repository, persistence, Clock.fixed(now.toInstant(), ZoneOffset.UTC));
     }
 
+    @Test
+    void matchesTheVerifiedLegFromIssueToFirstForecast() throws IOException {
+        saveObservationRule(14.7, 123.3);
+        persistence.persist(episode(NEXT_EPISODE));
+        var request = repository.findPendingGeometry(1).getFirst();
+        var fixture = new ClassPathResource("gdacs/uwan-episode-20-forecast-geometry.json");
+        var geometry = GdacsEpisodeGeometry.parse(MAPPER.readTree(fixture.getContentAsByteArray()), request);
+        var html = new ClassPathResource("gdacs/uwan-episode-20-bulletin-timeline.html")
+                .getContentAsString(StandardCharsets.UTF_8);
+        var url = URI.create(timedForecast().sourceUrl().replace("episodeid=19", "episodeid=20"));
+        var forecast = GdacsBulletinForecast.parse(html, url, request, geometry).orElseThrow();
+
+        persistence.storeGeometry(request, geometry, forecast, REPLAY_TIME.plusHours(6));
+
+        assertThat(jdbc.queryForObject("SELECT distance_meters FROM gdacs_forecast_observation", Double.class))
+                .isLessThan(1000);
+    }
+
+    @Test
+    void retriesBulletinWithoutRefetchingSavedGeometry() throws IOException {
+        saveObservationRule();
+        var storm = episode(FIRST_EPISODE);
+        persistence.persist(storm);
+        var request = repository.findPendingGeometry(1).getFirst();
+        given(client.fetchGeometry(any())).willReturn(GdacsEpisodeGeometry.parse(geometryPayload(), request));
+        given(client.fetchTimedForecast(any(), any())).willThrow(new ResourceAccessException("timeout"))
+                .willReturn(Optional.empty()).willReturn(Optional.of(timedForecast()));
+
+        workerAt(REPLAY_TIME).fetchPending();
+        persistence.persist(storm);
+        workerAt(REPLAY_TIME.plusMinutes(1)).fetchPending();
+        then(client).should(times(1)).fetchTimedForecast(any(), any());
+        workerAt(REPLAY_TIME.plusMinutes(5)).fetchPending();
+        workerAt(REPLAY_TIME.plusMinutes(10)).fetchPending();
+        workerAt(REPLAY_TIME.plusMinutes(15)).fetchPending();
+
+        then(client).should(times(1)).fetchGeometry(any());
+        then(client).should(times(3)).fetchTimedForecast(any(), any());
+        assertThat(jdbc.queryForObject("SELECT evaluated_at FROM gdacs_forecast_observation", OffsetDateTime.class))
+                .isEqualTo(REPLAY_TIME.plusMinutes(10));
+    }
+
+    @Test
+    void ignoresBulletinRetrySupersededDuringFetch() throws IOException {
+        saveObservationRule();
+        persistence.persist(episode(FIRST_EPISODE));
+        var request = repository.findPendingGeometry(1).getFirst();
+        given(client.fetchGeometry(any())).willReturn(GdacsEpisodeGeometry.parse(geometryPayload(), request));
+        given(client.fetchTimedForecast(any(), any())).willReturn(Optional.empty()).willAnswer(call -> {
+            persistence.persist(episode(NEXT_EPISODE));
+            return Optional.of(timedForecast());
+        });
+
+        workerAt(REPLAY_TIME).fetchPending();
+        workerAt(REPLAY_TIME.plusMinutes(5)).fetchPending();
+
+        then(client).should(times(2)).fetchTimedForecast(any(), any());
+        assertThat(repository.findDueBulletins(REPLAY_TIME.plusHours(1), 10)).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gdacs_forecast_observation", Long.class)).isZero();
+    }
+
+    private UUID saveObservationRule() {
+        return saveObservationRule(14.9, 123.5);
+    }
+
+    private UUID saveObservationRule(double latitude, double longitude) {
+        var userId = UUID.randomUUID();
+        var areaId = UUID.randomUUID();
+        var locationId = UUID.randomUUID();
+        var ruleId = UUID.randomUUID();
+        jdbc.update("INSERT INTO users (id, email, password_hash) VALUES (?, 'gdacs-observation@example.com', 'hash')",
+                userId);
+        jdbc.update("""
+                INSERT INTO geographic_areas (id, psgc_code, name, type)
+                VALUES (?, '9999999999', 'Observation test area', 'MUNICIPALITY')
+                """, areaId);
+        jdbc.update("""
+                INSERT INTO locations (id, user_id, name, geographic_area_id, latitude, longitude, location)
+                VALUES (?, ?, 'Replay point', ?, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326)::geography)
+                """, locationId, userId, areaId, latitude, longitude, longitude, latitude);
+        jdbc.update("INSERT INTO alert_rules (id, location_id, disaster_type) VALUES (?, ?, 'TYPHOON')",
+                ruleId, locationId);
+        return ruleId;
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {5, 30, 100})
+    void honorsExplicitTyphoonRadius(int radiusKm) throws IOException {
+        // The advisory is independent even when the proximity preference excludes this point.
+        var rule = saveObservationRule(radiusKm == 100 ? 14.2 : 14.7, 123.5);
+        jdbc.update("UPDATE alert_rules SET radius_km = ? WHERE id = ?", radiusKm, rule);
+        persistence.persist(episode(FIRST_EPISODE));
+        var request = repository.findPendingGeometry(1).getFirst();
+        var geometry = GdacsEpisodeGeometry.parse(geometryPayload(), request);
+
+        persistence.storeGeometry(request, geometry, timedForecast(), REPLAY_TIME);
+
+        var radii = jdbc.queryForList("""
+                SELECT radius_meters FROM gdacs_forecast_observation WHERE observation_kind = 'PROXIMITY'
+                    AND window_end_at = evaluated_at + interval '24 hours'
+                """, Double.class);
+        assertThat(jdbc.queryForList("""
+                SELECT radius_meters FROM gdacs_forecast_observation WHERE observation_kind = 'ADVISORY'
+                    AND window_end_at = evaluated_at + interval '48 hours'
+                """, Double.class)).containsExactly(300000.0);
+        if (radiusKm == 5) {
+            assertThat(radii).isEmpty();
+        } else {
+            assertThat(radii).containsExactly(radiusKm * 1000.0);
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM alerts", Long.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM notifications", Long.class)).isZero();
+    }
+
+    @Test
+    void estimatesClosestApproachInsideTheVerifiedLeg() throws IOException {
+        saveObservationRule(15.6, 122.15);
+        persistence.persist(episode(FIRST_EPISODE));
+        var request = repository.findPendingGeometry(1).getFirst();
+        persistence.storeGeometry(request, GdacsEpisodeGeometry.parse(geometryPayload(), request),
+                timedForecast(), REPLAY_TIME);
+
+        // The location is near the midpoint at +18 h. Evaluation started five minutes after issue.
+        assertThat(jdbc.queryForObject("SELECT lead_seconds FROM gdacs_forecast_observation", Double.class))
+                .isBetween(17.8 * 3600, 18.0 * 3600);
+    }
+
+    @Test
+    void recordsZeroLeadWhenOnlyTheFinalVerifiedPointRemains() throws IOException {
+        saveObservationRule(17.4, 119.0);
+        persistence.persist(episode(FIRST_EPISODE));
+        var request = repository.findPendingGeometry(1).getFirst();
+        var end = REPLAY_TIME.minusMinutes(5).plusHours(36);
+        persistence.storeGeometry(request, GdacsEpisodeGeometry.parse(geometryPayload(), request),
+                timedForecast(), end);
+
+        assertThat(jdbc.queryForObject("SELECT lead_seconds FROM gdacs_forecast_observation", Double.class))
+                .isZero();
+    }
+
+    @Test
+    void observesTheLaterApproachWithoutExtendingTheUsersProximityWindow() throws IOException {
+        var rule = saveObservationRule(17.4, 119.0);
+        jdbc.update("UPDATE alert_rules SET radius_km = 50 WHERE id = ?", rule);
+        persistence.persist(episode(FIRST_EPISODE));
+        var request = repository.findPendingGeometry(1).getFirst();
+        persistence.storeGeometry(request, GdacsEpisodeGeometry.parse(geometryPayload(), request),
+                timedForecast(), REPLAY_TIME);
+
+        assertThat(jdbc.queryForObject("SELECT observation_kind FROM gdacs_forecast_observation", String.class))
+                .isEqualTo("ADVISORY");
+        assertThat(jdbc.queryForObject("SELECT closest_approach_at FROM gdacs_forecast_observation",
+                OffsetDateTime.class)).isEqualTo(REPLAY_TIME.minusMinutes(5).plusHours(36));
+    }
+
+    @Test
+    void skipsStormDeactivatedDuringBulletinFetch() throws IOException {
+        saveObservationRule();
+        var storm = episode(FIRST_EPISODE);
+        persistence.persist(storm);
+        var request = repository.findPendingGeometry(1).getFirst();
+        var raw = MAPPER.readTree(storm.rawPayload());
+        ((ObjectNode) raw.path("properties")).put("iscurrent", false);
+        persistence.persistRecovered(new GdacsFeature(MAPPER.treeToValue(raw, GdacsFeature.class).properties(),
+                storm.geometry(), raw.toString()));
+
+        persistence.storeGeometry(request, GdacsEpisodeGeometry.parse(geometryPayload(), request),
+                timedForecast(), REPLAY_TIME);
+
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gdacs_forecast_observation", Long.class)).isZero();
+    }
+
+    @Test
+    void retainsOriginalMatchInputWhenRevisionHasNoBulletin() throws IOException {
+        saveObservationRule();
+        persistence.persist(episode(FIRST_EPISODE));
+        var request = repository.findPendingGeometry(1).getFirst();
+        persistence.storeGeometry(request, GdacsEpisodeGeometry.parse(geometryPayload(), request),
+                timedForecast(), REPLAY_TIME);
+        var revised = "2026-02-11T15:30:00";
+        persistence.persist(episode(EVENT_ID, FIRST_EPISODE, revised));
+        var next = repository.findPendingGeometry(1).getFirst();
+        var data = geometryPayload();
+        for (var item : data.path("features")) {
+            ((ObjectNode) item.path("properties")).put("datemodified", revised);
+        }
+
+        persistence.storeGeometry(next, GdacsEpisodeGeometry.parse(data, next), null, REPLAY_TIME.plusMinutes(10));
+
+        var original = jdbc.queryForObject("""
+                SELECT timed_forecast_payload::text FROM gdacs_forecast_revision
+                JOIN gdacs_forecast_observation USING (episode_id, geometry_source_modified_at)
+                """, String.class);
+        assertThat(MAPPER.readValue(original, GdacsTimedForecast.class)).isEqualTo(timedForecast());
+    }
+
+    private GdacsTimedForecast timedForecast() throws IOException {
+        try (var stream = new ClassPathResource("gdacs/uwan-episode-19-bulletin-forecast.json").getInputStream()) {
+            return MAPPER.readValue(stream, GdacsTimedForecast.class);
+        }
+    }
+
     private Boolean pending(long episodeId) {
         return jdbc.queryForObject("SELECT geometry_fetch_pending FROM typhoon_episode WHERE gdacs_episode_id = ?",
                 Boolean.class, episodeId);
@@ -363,5 +667,74 @@ class GdacsGeometryWorkerTest {
             var parsed = MAPPER.treeToValue(feature, GdacsFeature.class);
             return new GdacsFeature(parsed.properties(), parsed.geometry(), feature.toString());
         }
+    }
+
+    @Test
+    void evaluatesSavedEarlyBulletinOnceAtIssueWithoutRefetching() throws IOException {
+        saveObservationRule();
+        var storm = episode(FIRST_EPISODE);
+        persistence.persist(storm);
+        var request = repository.findPendingGeometry(1).getFirst();
+        given(client.fetchGeometry(any())).willReturn(GdacsEpisodeGeometry.parse(geometryPayload(), request));
+        given(client.fetchTimedForecast(any(), any())).willReturn(Optional.of(timedForecast()));
+        workerAt(REPLAY_TIME.minusMinutes(6)).fetchPending();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gdacs_forecast_observation", Long.class)).isZero();
+        persistence.persist(storm);
+        workerAt(REPLAY_TIME.minusMinutes(5)).fetchPending();
+        workerAt(REPLAY_TIME.plusMinutes(10)).fetchPending();
+        then(client).should(times(1)).fetchTimedForecast(any(), any());
+        assertThat(jdbc.queryForObject("SELECT evaluated_at FROM gdacs_forecast_observation", OffsetDateTime.class))
+                .isEqualTo(REPLAY_TIME.minusMinutes(5));
+        assertThat(repository.findDueBulletins(REPLAY_TIME.plusHours(1), 1)).isEmpty();
+    }
+
+    @Test
+    void ignoresOverflowingProximityRadiusWhileRecordingAdvisory() throws IOException {
+        var rule = saveObservationRule();
+        jdbc.update("UPDATE alert_rules SET radius_km = ? WHERE id = ?", Double.MAX_VALUE, rule);
+        persistence.persist(episode(FIRST_EPISODE));
+        var request = repository.findPendingGeometry(1).getFirst();
+        persistence.storeGeometry(request, GdacsEpisodeGeometry.parse(geometryPayload(), request), timedForecast(), REPLAY_TIME);
+        assertThat(jdbc.queryForList("SELECT observation_kind FROM gdacs_forecast_observation", String.class))
+                .containsExactly("ADVISORY");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pausesEarlyBulletinReceivedOnRetryUntilReactivation(boolean reorderUrl) throws IOException {
+        saveObservationRule();
+        var storm = episode(FIRST_EPISODE);
+        persistence.persist(storm);
+        var request = repository.findPendingGeometry(1).getFirst();
+        var geometry = GdacsEpisodeGeometry.parse(geometryPayload(), request);
+        persistence.storeGeometry(request, geometry, null, REPLAY_TIME.minusMinutes(11));
+        given(client.fetchTimedForecast(any(), any())).willReturn(Optional.of(timedForecast()));
+        workerAt(REPLAY_TIME.minusMinutes(6)).fetchPending();
+
+        var raw = MAPPER.readTree(storm.rawPayload());
+        ((ObjectNode) raw.path("properties")).put("iscurrent", false);
+        persistence.persistRecovered(new GdacsFeature(MAPPER.treeToValue(raw, GdacsFeature.class).properties(),
+                storm.geometry(), raw.toString()));
+        workerAt(REPLAY_TIME).fetchPending();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gdacs_forecast_observation", Long.class)).isZero();
+
+        if (reorderUrl) {
+            var properties = (ObjectNode) raw.path("properties");
+            properties.put("iscurrent", true);
+            String query = URI.create(request.url()).getRawQuery();
+            String reordered = String.join("&", List.of(query.split("&")).reversed());
+            assertThat(reordered).isNotEqualTo(query);
+            ((ObjectNode) properties.path("url")).put("geometry", request.url().replace(query, reordered));
+            storm = new GdacsFeature(MAPPER.treeToValue(raw, GdacsFeature.class).properties(),
+                    storm.geometry(), raw.toString());
+        }
+        persistence.persistRecovered(storm);
+        assertThat(repository.findPendingGeometry(1)).isEmpty();
+        workerAt(REPLAY_TIME.plusMinutes(1)).fetchPending();
+        workerAt(REPLAY_TIME.plusMinutes(2)).fetchPending();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gdacs_forecast_revision", Long.class)).isOne();
+        then(client).should(times(1)).fetchTimedForecast(any(), any());
+        then(client).shouldHaveNoMoreInteractions();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gdacs_forecast_observation", Long.class)).isOne();
     }
 }

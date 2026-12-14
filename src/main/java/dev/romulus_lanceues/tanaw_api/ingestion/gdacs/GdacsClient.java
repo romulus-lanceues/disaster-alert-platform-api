@@ -15,6 +15,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
@@ -27,6 +28,7 @@ class GdacsClient {
 
     static final int MAX_SEARCH_PAGE_SIZE = 100;
     private static final int MAX_GEOMETRY_RESPONSE_BYTES = 8 * 1024 * 1024;
+    private static final int MAX_BULLETIN_RESPONSE_BYTES = 2 * 1024 * 1024;
 
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
@@ -66,6 +68,32 @@ class GdacsClient {
                         throw new RestClientException("GDACS returned invalid episode geometry", ex);
                     }
                 });
+    }
+
+    static boolean supportsBulletin(GdacsGeometryRequest request, GdacsEpisodeGeometry geometry) {
+        return "JTWC".equals(request.upstreamSource()) && !geometry.forecastTrack().isEmpty();
+    }
+
+    Optional<GdacsTimedForecast> fetchTimedForecast(GdacsGeometryRequest request, GdacsEpisodeGeometry geometry) {
+        if (!supportsBulletin(request, geometry)) {
+            return Optional.empty();
+        }
+        var uri = UriComponentsBuilder.fromUri(baseUrl.resolve("/Cyclones/report.aspx"))
+                .queryParam("episodeid", request.gdacsEpisodeId())
+                .queryParam("eventid", request.eventId())
+                .queryParam("eventtype", "TC")
+                .queryParam("sourceid", request.upstreamSource())
+                .build().toUri();
+        return restClient.get().uri(uri).exchange((httpRequest, response) -> {
+            if (!response.getStatusCode().is2xxSuccessful()) {
+                return Optional.empty();
+            }
+            byte[] body = response.getBody().readNBytes(MAX_BULLETIN_RESPONSE_BYTES + 1);
+            if (body.length > MAX_BULLETIN_RESPONSE_BYTES) {
+                return Optional.empty();
+            }
+            return GdacsBulletinForecast.parse(new String(body, StandardCharsets.UTF_8), uri, request, geometry);
+        });
     }
 
     private URI geometryUri(GdacsGeometryRequest request) {

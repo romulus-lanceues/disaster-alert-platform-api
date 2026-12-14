@@ -43,7 +43,10 @@ public record AlertRuleResponse(
         Double minimumMagnitude,
 
         @Schema(
-                description = "Radius around the location in kilometers; null means no radius filter",
+                description = "Radius in kilometers from the saved location. An unset radius leaves earthquakes "
+                        + "unfiltered by distance. An explicit typhoon radius adds a 24-hour proximity check. "
+                        + "The 300 km / 48-hour advisory and official warnings are independent of this setting. "
+                        + "Cyclone delivery is disabled.",
                 example = "50.0",
                 nullable = true
         )

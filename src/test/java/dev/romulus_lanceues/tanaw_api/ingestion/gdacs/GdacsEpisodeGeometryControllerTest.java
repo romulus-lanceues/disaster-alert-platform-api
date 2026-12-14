@@ -122,6 +122,18 @@ class GdacsEpisodeGeometryControllerTest {
     }
 
     @Test
+    void reportsVerifiedTimesWhenTheTimedBulletinWasSavedWithTheGeometry() throws Exception {
+        var forecast = MAPPER.treeToValue(fixture("gdacs/uwan-episode-19-bulletin-forecast.json"),
+                GdacsTimedForecast.class);
+        saveEpisodeGeometry(forecast);
+
+        mockMvc.perform(geometryRequest(EPISODE_ID, SOURCE))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.forecastValidTimesVerified").value(true))
+                .andExpect(jsonPath("$.forecastTrack[0].geometry.coordinates", hasSize(2)));
+    }
+
+    @Test
     void reportsPendingGeometryWithoutReturningAnOlderEpisodeAsTheRequestedOne() throws Exception {
         saveEpisodeGeometry();
         persistence.persist(episode(38, REVISION.plusHours(1), true));
@@ -213,10 +225,14 @@ class GdacsEpisodeGeometryControllerTest {
     }
 
     private void saveEpisodeGeometry() throws IOException {
+        saveEpisodeGeometry(null);
+    }
+
+    private void saveEpisodeGeometry(GdacsTimedForecast forecast) throws IOException {
         persistence.persist(episode(EPISODE_ID, REVISION, true));
         var request = repository.findPendingGeometry(1).getFirst();
         var payload = fixture("gdacs/uwan-episode-19-geometry.json");
-        persistence.storeGeometry(request, GdacsEpisodeGeometry.parse(payload, request), FETCHED_AT);
+        persistence.storeGeometry(request, GdacsEpisodeGeometry.parse(payload, request), forecast, FETCHED_AT);
     }
 
     private GdacsFeature episode(long episodeId, OffsetDateTime revision, boolean hasGeometry) throws IOException {

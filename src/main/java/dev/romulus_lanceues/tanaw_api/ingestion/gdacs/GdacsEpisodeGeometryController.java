@@ -18,7 +18,8 @@ public class GdacsEpisodeGeometryController {
     private final GdacsEpisodeGeometryService geometryService;
 
     @Operation(summary = "Get the recorded tracks for a GDACS cyclone episode",
-            description = "Observed and forecast tracks follow GDACS feature labels. Forecast valid times are unverified. "
+            description = "Observed and forecast tracks follow GDACS feature labels. The verification flag indicates "
+                    + "whether a timed bulletin forecast was verified and saved with the geometry. "
                     + "Geometry freshness is relative to the latest observation of the requested episode and source.")
     @GetMapping("/{eventId}/episodes/{episodeId}/geometry")
     public GdacsEpisodeGeometryResponse getGeometry(@PathVariable @Positive long eventId,

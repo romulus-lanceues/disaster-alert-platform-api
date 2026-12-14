@@ -76,7 +76,9 @@ class FlywayMigrationTest {
                         "earthquake",
                         "notification_endpoints",
                         "gdacs_search_checkpoint",
-                        "gdacs_inactive_detail_observation"
+                        "gdacs_inactive_detail_observation",
+                        "gdacs_forecast_revision",
+                        "gdacs_forecast_observation"
                 );
     }
 
@@ -138,10 +140,10 @@ class FlywayMigrationTest {
         );
 
         assertThat(versions)
-                .as("All 22 versioned migrations should have been applied successfully")
+                .as("All 23 versioned migrations should have been applied successfully")
                 .containsExactly(
                         "1", "2", "3", "4", "5", "6",
-                        "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22"
+                        "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23"
                 );
     }
 

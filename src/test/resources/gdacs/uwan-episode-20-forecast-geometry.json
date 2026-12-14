@@ -1,0 +1,180 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            119.5,
+            16.7
+          ],
+          [
+            118.4,
+            17.7
+          ]
+        ]
+      },
+      "properties": {
+        "eventtype": "TC",
+        "eventid": 1001234,
+        "episodeid": 20,
+        "source": "JTWC",
+        "datemodified": "2026-02-11T15:18:59.037",
+        "polygondate": "2025-11-09T00:00:00",
+        "forecast": true
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            121.8,
+            15.4
+          ],
+          [
+            119.5,
+            16.7
+          ]
+        ]
+      },
+      "properties": {
+        "eventtype": "TC",
+        "eventid": 1001234,
+        "episodeid": 20,
+        "source": "JTWC",
+        "datemodified": "2026-02-11T15:18:59.037",
+        "polygondate": "2025-11-09T00:00:00",
+        "forecast": true
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            124.8,
+            14.0
+          ],
+          [
+            121.8,
+            15.4
+          ]
+        ]
+      },
+      "properties": {
+        "eventtype": "TC",
+        "eventid": 1001234,
+        "episodeid": 20,
+        "source": "JTWC",
+        "datemodified": "2026-02-11T15:18:59.037",
+        "polygondate": "2025-11-09T00:00:00",
+        "forecast": true
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            120.7,
+            24.0
+          ],
+          [
+            125.6,
+            25.6
+          ]
+        ]
+      },
+      "properties": {
+        "eventtype": "TC",
+        "eventid": 1001234,
+        "episodeid": 20,
+        "source": "JTWC",
+        "datemodified": "2026-02-11T15:18:59.037",
+        "polygondate": "2025-11-09T00:00:00",
+        "forecast": true
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            117.8,
+            18.7
+          ],
+          [
+            118.3,
+            21.3
+          ]
+        ]
+      },
+      "properties": {
+        "eventtype": "TC",
+        "eventid": 1001234,
+        "episodeid": 20,
+        "source": "JTWC",
+        "datemodified": "2026-02-11T15:18:59.037",
+        "polygondate": "2025-11-09T00:00:00",
+        "forecast": true
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            118.3,
+            21.3
+          ],
+          [
+            120.7,
+            24.0
+          ]
+        ]
+      },
+      "properties": {
+        "eventtype": "TC",
+        "eventid": 1001234,
+        "episodeid": 20,
+        "source": "JTWC",
+        "datemodified": "2026-02-11T15:18:59.037",
+        "polygondate": "2025-11-09T00:00:00",
+        "forecast": true
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            118.4,
+            17.7
+          ],
+          [
+            117.8,
+            18.7
+          ]
+        ]
+      },
+      "properties": {
+        "eventtype": "TC",
+        "eventid": 1001234,
+        "episodeid": 20,
+        "source": "JTWC",
+        "datemodified": "2026-02-11T15:18:59.037",
+        "polygondate": "2025-11-09T00:00:00",
+        "forecast": true
+      }
+    }
+  ]
+}

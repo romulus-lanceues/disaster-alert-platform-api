@@ -36,6 +36,7 @@ class GdacsCycloneRepository {
     Optional<StoredEpisodeGeometry> findEpisodeGeometry(long eventId, long episodeId, String upstreamSource) {
         return jdbc.query("""
                 SELECT episode.id, episode.disaster_event_id, episode.geometry_payload::text AS geometry_payload,
+                    episode.timed_forecast_payload::text AS timed_forecast_payload,
                     episode.geometry_fetch_pending, episode.geometry_fetched_at, episode.geometry_source_url,
                     episode.geometry_source_modified_at, episode.last_observed_modified_at,
                     episode.geometry_source_modified_at IS NOT NULL
@@ -49,7 +50,8 @@ class GdacsCycloneRepository {
                 """, new MapSqlParameterSource("externalId", Long.toString(eventId))
                 .addValue("episodeId", episodeId).addValue("upstreamSource", upstreamSource),
                 (rs, row) -> new StoredEpisodeGeometry(rs.getObject("disaster_event_id", UUID.class),
-                        rs.getString("geometry_payload"), rs.getBoolean("geometry_fetch_pending"),
+                        rs.getString("geometry_payload"), rs.getString("timed_forecast_payload"),
+                        rs.getBoolean("geometry_fetch_pending"),
                         rs.getObject("geometry_fetched_at", OffsetDateTime.class),
                         rs.getObject("last_observed_modified_at", OffsetDateTime.class),
                         rs.getBoolean("matches_latest_observation"),
@@ -59,7 +61,8 @@ class GdacsCycloneRepository {
                 .stream().findFirst();
     }
 
-    record StoredEpisodeGeometry(UUID disasterEventId, String payload, boolean fetchPending, OffsetDateTime fetchedAt,
+    record StoredEpisodeGeometry(UUID disasterEventId, String payload, String timedForecastPayload,
+                                 boolean fetchPending, OffsetDateTime fetchedAt,
                                  OffsetDateTime lastObservedModifiedAt, boolean matchesLatestObservation,
                                  GdacsGeometryRequest savedRevision) {}
 
@@ -78,21 +81,88 @@ class GdacsCycloneRepository {
                 rs.getObject("source_modified_at", OffsetDateTime.class)));
     }
 
+    List<GdacsGeometryRequest> findDueBulletins(OffsetDateTime now, int limit) {
+        return jdbc.query("""
+                SELECT episode.id, event.external_id, episode.gdacs_episode_id, episode.upstream_source,
+                    episode.geometry_url, episode.source_modified_at
+                FROM typhoon_episode episode
+                JOIN disaster_events event ON event.id = episode.disaster_event_id
+                WHERE episode.bulletin_retry_at <= :now AND NOT episode.geometry_fetch_paused
+                  AND event.source = 'GDACS'
+                ORDER BY episode.bulletin_retry_at, episode.id
+                LIMIT :limit
+                """, new MapSqlParameterSource("now", now).addValue("limit", limit),
+                (rs, row) -> new GdacsGeometryRequest(rs.getObject("id", UUID.class),
+                        Long.parseLong(rs.getString("external_id")), rs.getLong("gdacs_episode_id"),
+                        rs.getString("upstream_source"), rs.getString("geometry_url"),
+                        rs.getObject("source_modified_at", OffsetDateTime.class)));
+    }
+
+    Optional<String> takeDueForecast(GdacsGeometryRequest request, OffsetDateTime now) {
+        return jdbc.queryForList("""
+                UPDATE typhoon_episode SET bulletin_retry_at = NULL
+                WHERE id = :id AND bulletin_retry_at <= :now AND NOT geometry_fetch_paused
+                  AND timed_forecast_payload IS NOT NULL
+                  AND geometry_source_url = :url AND geometry_source_modified_at = :modifiedAt
+                  AND last_observed_modified_at = :modifiedAt
+                RETURNING timed_forecast_payload::text
+                """, geometryRevision(request).addValue("now", now), String.class).stream().findFirst();
+    }
+
+    Optional<String> findDueBulletinGeometry(GdacsGeometryRequest request, OffsetDateTime now) {
+        return jdbc.queryForList("""
+                SELECT geometry_payload::text FROM typhoon_episode
+                WHERE id = :id AND bulletin_retry_at <= :now
+                  AND NOT geometry_fetch_paused AND timed_forecast_payload IS NULL
+                  AND geometry_source_url = :url AND geometry_source_modified_at = :modifiedAt
+                  AND last_observed_modified_at = :modifiedAt
+                """, geometryRevision(request).addValue("now", now), String.class).stream().findFirst();
+    }
+
+    boolean storeBulletinRetry(GdacsGeometryRequest request, String forecast, OffsetDateTime evaluatedAt,
+                               OffsetDateTime retryAt) {
+        return jdbc.update("""
+                UPDATE typhoon_episode
+                SET timed_forecast_payload = CAST(:forecast AS JSONB), bulletin_retry_at = :retryAt
+                WHERE id = :id AND bulletin_retry_at <= :evaluatedAt
+                  AND NOT geometry_fetch_paused AND timed_forecast_payload IS NULL
+                  AND geometry_source_url = :url AND geometry_source_modified_at = :modifiedAt
+                  AND last_observed_modified_at = :modifiedAt
+                """, geometryRevision(request).addValue("forecast", forecast, Types.VARCHAR)
+                .addValue("evaluatedAt", evaluatedAt)
+                .addValue("retryAt", retryAt, Types.TIMESTAMP_WITH_TIMEZONE)) == 1;
+    }
+
+    void retainForecast(GdacsGeometryRequest request) {
+        jdbc.update("""
+                INSERT INTO gdacs_forecast_revision (episode_id, geometry_source_modified_at, timed_forecast_payload)
+                SELECT id, geometry_source_modified_at, timed_forecast_payload
+                FROM typhoon_episode WHERE id = :id AND geometry_source_modified_at = :modifiedAt
+                """, geometryRevision(request));
+    }
+
     boolean isGeometryPending(GdacsGeometryRequest request) {
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM typhoon_episode WHERE %s)
                 """.formatted(PENDING_GEOMETRY_REVISION), geometryRevision(request), Boolean.class));
     }
 
-    void storeGeometry(GdacsGeometryRequest request, GdacsEpisodeGeometry geometry, OffsetDateTime fetchedAt) {
-        jdbc.update("""
+    boolean storeGeometry(GdacsGeometryRequest request, GdacsEpisodeGeometry geometry, String timedForecastPayload,
+                          OffsetDateTime fetchedAt, OffsetDateTime retryAt) {
+        return jdbc.queryForList("""
                 UPDATE typhoon_episode SET geometry_payload = CAST(:payload AS JSONB),
+                    timed_forecast_payload = CAST(:timedForecast AS JSONB),
                     geometry_fetched_at = :at, geometry_source_url = :url,
                     geometry_source_modified_at = :modifiedAt, geometry_attempted_at = :at,
+                    bulletin_retry_at = CASE WHEN last_observed_modified_at = :modifiedAt THEN CAST(:retryAt AS timestamptz) END,
                     geometry_fetch_pending = FALSE
                 WHERE %s
+                RETURNING geometry_source_modified_at = last_observed_modified_at
                 """.formatted(PENDING_GEOMETRY_REVISION), geometryRevision(request)
-                .addValue("at", fetchedAt).addValue("payload", geometry.payload().toString()));
+                .addValue("retryAt", retryAt, Types.TIMESTAMP_WITH_TIMEZONE)
+                .addValue("at", fetchedAt).addValue("payload", geometry.payload().toString())
+                .addValue("timedForecast", timedForecastPayload, Types.VARCHAR), Boolean.class)
+                .contains(Boolean.TRUE);
     }
 
     void recordGeometryFailure(GdacsGeometryRequest request, OffsetDateTime attemptedAt) {
@@ -293,7 +363,7 @@ class GdacsCycloneRepository {
                             EXCLUDED.last_observed_modified_at),
                         geometry_url = EXCLUDED.geometry_url,
                         geometry_fetch_pending = TRUE,
-                        geometry_attempted_at = NULL,
+                        geometry_attempted_at = NULL, bulletin_retry_at = NULL,
                         raw_payload = EXCLUDED.raw_payload
                     WHERE EXCLUDED.geometry_url IS NOT NULL
                         AND (typhoon_episode.source_modified_at IS NULL
@@ -302,6 +372,8 @@ class GdacsCycloneRepository {
                                  AND (NOT COALESCE(typhoon_episode.geometry_url ~ '[^[:space:]]', FALSE)
                                      -- Recover a failed same-revision URL while keeping completed work stable.
                                      OR (typhoon_episode.geometry_url <> EXCLUDED.geometry_url
+                                         -- Paused bulletin work already has geometry for this revision.
+                                         AND typhoon_episode.bulletin_retry_at IS NULL
                                          AND typhoon_episode.geometry_attempted_at IS NOT NULL
                                          AND (typhoon_episode.geometry_fetch_pending
                                              OR typhoon_episode.geometry_fetch_paused)))))
@@ -314,7 +386,7 @@ class GdacsCycloneRepository {
 
     void advanceEpisodeObservation(UUID stormId, GdacsFeatureProperties properties) {
         jdbc.update("""
-                UPDATE typhoon_episode SET last_observed_modified_at = :modifiedAt
+                UPDATE typhoon_episode SET last_observed_modified_at = :modifiedAt, bulletin_retry_at = NULL
                 WHERE disaster_event_id = :stormId AND gdacs_episode_id = :episodeId
                   AND upstream_source = :upstreamSource
                   AND (last_observed_modified_at IS NULL OR last_observed_modified_at < :modifiedAt)
@@ -390,21 +462,23 @@ class GdacsCycloneRepository {
                                 AND storm.gdacs_status_source = episode.upstream_source
                                 AND storm.gdacs_current IS NOT NULL
                                 THEN CASE WHEN storm.gdacs_current THEN 'pending' ELSE 'paused' END
-                            WHEN episode.geometry_fetch_pending THEN 'pending'
+                            WHEN episode.geometry_fetch_pending OR episode.bulletin_retry_at IS NOT NULL THEN 'pending'
                             ELSE 'cancelled'
                         END AS desired_state
                     FROM typhoon_episode episode
                     JOIN typhoon storm ON storm.disaster_event_id = episode.disaster_event_id
                     CROSS JOIN latest_episode latest
                     WHERE episode.disaster_event_id = :stormId
-                      AND (episode.geometry_fetch_pending OR episode.geometry_fetch_paused)
+                      AND (episode.geometry_fetch_pending OR episode.geometry_fetch_paused OR episode.bulletin_retry_at IS NOT NULL)
                 )
                 UPDATE typhoon_episode episode
-                SET geometry_fetch_pending = work.desired_state = 'pending',
+                SET bulletin_retry_at = CASE WHEN work.desired_state <> 'cancelled' THEN episode.bulletin_retry_at END,
+                    geometry_fetch_pending = work.desired_state = 'pending' AND episode.bulletin_retry_at IS NULL,
                     geometry_fetch_paused = work.desired_state = 'paused'
                 FROM geometry_work work
                 WHERE episode.id = work.id
-                  AND (episode.geometry_fetch_pending, episode.geometry_fetch_paused)
+                  AND (episode.geometry_fetch_pending OR (episode.bulletin_retry_at IS NOT NULL AND NOT episode.geometry_fetch_paused),
+                       episode.geometry_fetch_paused)
                       IS DISTINCT FROM (work.desired_state = 'pending', work.desired_state = 'paused')
                 """, new MapSqlParameterSource("stormId", stormId));
     }

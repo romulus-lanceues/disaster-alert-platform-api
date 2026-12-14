@@ -15,6 +15,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.ParameterizedTest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
@@ -168,14 +170,15 @@ class AlertRuleControllerTest {
             then(alertRuleService).shouldHaveNoInteractions();
         }
 
-        @Test
-        @DisplayName("should return 400 Bad Request when thresholds are negative")
-        void shouldReturn400BadRequest_whenThresholdsAreNegative() throws Exception {
+        @ParameterizedTest
+        @ValueSource(doubles = {-5.0, 20101.0, Double.MAX_VALUE})
+        @DisplayName("should reject negative magnitude and out-of-range radius")
+        void shouldRejectInvalidThresholds(double radius) throws Exception {
             UUID userId = UUID.randomUUID();
             String token = jwtFactory.createValidToken(userId);
 
             AlertRuleRequest invalidRequest = new AlertRuleRequest(
-                    UUID.randomUUID(), DisasterType.EARTHQUAKE, -1.0, -5.0, null);
+                    UUID.randomUUID(), DisasterType.EARTHQUAKE, -1.0, radius, null);
 
             mockMvc.perform(post(BASE_URL)
                             .with(csrf())
@@ -443,14 +446,15 @@ class AlertRuleControllerTest {
             then(alertRuleService).should().updateThresholds(ruleId, userId, null, null, null);
         }
 
-        @Test
-        @DisplayName("should return 400 Bad Request when threshold values are negative")
-        void shouldReturn400BadRequest_whenThresholdValuesAreNegative() throws Exception {
+        @ParameterizedTest
+        @ValueSource(doubles = {-5.0, 20101.0, Double.MAX_VALUE})
+        @DisplayName("should reject negative magnitude and out-of-range radius")
+        void shouldRejectInvalidThresholds(double radius) throws Exception {
             UUID userId = UUID.randomUUID();
             String token = jwtFactory.createValidToken(userId);
             UUID ruleId = UUID.randomUUID();
 
-            AlertRuleThresholdRequest request = new AlertRuleThresholdRequest(-1.0, -5.0, null);
+            AlertRuleThresholdRequest request = new AlertRuleThresholdRequest(-1.0, radius, null);
 
             mockMvc.perform(patch(BASE_URL + "/{id}/thresholds", ruleId)
                             .with(csrf())

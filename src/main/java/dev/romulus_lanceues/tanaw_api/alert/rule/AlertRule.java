@@ -24,6 +24,9 @@ import java.util.UUID;
 @AllArgsConstructor(access = AccessLevel.PRIVATE)
 public class AlertRule {
 
+    // Rounded above half Earth's circumference, covering every possible surface distance.
+    public static final int MAX_RADIUS_KM = 20_100;
+
     @Id
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;

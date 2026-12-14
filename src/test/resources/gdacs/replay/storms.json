@@ -1,0 +1,117 @@
+[
+  {
+    "storm": "Rolly",
+    "eventId": 1000736,
+    "split": "development",
+    "episodes": [7, 10],
+    "missing": [8],
+    "firstSignal": "2020-10-30T09:00:00Z",
+    "warned": ["Virac"],
+    "clear": [],
+    "source": "https://pco.gov.ph/presidential-speech/situation-briefing-on-the-effects-of-typhoon-rolly-and-talk-to-the-people-of-president-rodrigo-roa-duterte/"
+  },
+  {
+    "storm": "Odette",
+    "eventId": 1000853,
+    "split": "development",
+    "episodes": [5, 8, 10],
+    "missing": [6],
+    "firstSignal": "2021-12-14T15:00:00Z",
+    "warned": ["Guiuan", "Surigao", "Claver"],
+    "clear": [],
+    "source": "https://mb.com.ph/2021/12/15/pagasa-raises-signal-no-1-in-some-areas-in-eastern-visayas-caraga-due-to-sts-odette"
+  },
+  {
+    "storm": "Karding",
+    "eventId": 1000922,
+    "split": "development",
+    "episodes": [4, 6],
+    "missing": [8],
+    "firstSignal": "2022-09-23T15:00:00Z",
+    "warned": ["Palanan", "Divilacan", "Casiguran"],
+    "clear": [],
+    "source": "https://newsinfo.inquirer.net/1669534/signal-no-1-raised-over-several-isabela-aurora-towns-as-karding-maintains-strength"
+  },
+  {
+    "storm": "Egay",
+    "eventId": 1000985,
+    "split": "development",
+    "episodes": [6, 10],
+    "missing": [3],
+    "firstSignal": "2023-07-23T09:00:00Z",
+    "warned": ["Virac"],
+    "clear": [],
+    "source": "https://mb.com.ph/2023/7/23/pagasa-raises-signal-no-1-as-egay-further-intensifies"
+  },
+  {
+    "storm": "Kristine",
+    "eventId": 1001115,
+    "split": "development",
+    "episodes": [1, 4, 6],
+    "missing": [2],
+    "firstSignal": "2024-10-20T21:00:00Z",
+    "warned": ["Virac", "Arteche", "Laoang"],
+    "clear": ["Davao", "Dumaguete"],
+    "source": "https://news.tv5.com.ph/national/read/tropical-depression-kristine-enters-par-signal-no-1-up-over-some-areas",
+    "clearSource": "https://pubfiles.pagasa.dost.gov.ph/pagasaweb/files/tamss/weather/tcprelimsummary/PAGASA_Prelim_2024_KRISTINE.pdf#page=7"
+  },
+  {
+    "storm": "Pepito",
+    "eventId": 1001124,
+    "split": "development",
+    "episodes": [20, 21, 24],
+    "missing": [22, 23],
+    "firstSignal": "2024-11-14T15:00:00Z",
+    "warned": ["Virac", "Legazpi", "Arteche", "Laoang"],
+    "clear": [],
+    "source": "https://pubfiles.pagasa.dost.gov.ph/tamss/weather/bulletin/TCB%231_pepito.pdf#page=2"
+  },
+  {
+    "storm": "Julian",
+    "eventId": 1001105,
+    "split": "development",
+    "episodes": [2, 4, 6, 8, 10],
+    "missing": [],
+    "firstSignal": null,
+    "warned": [],
+    "clear": ["Angeles", "Malolos", "Manila"],
+    "source": "https://pubfiles.pagasa.dost.gov.ph/pagasaweb/files/tamss/weather/tcprelimsummary/PAGASA_Prelim_2024_JULIAN_Rev.1.pdf#page=7",
+    "clearSource": "https://pubfiles.pagasa.dost.gov.ph/pagasaweb/files/tamss/weather/tcprelimsummary/PAGASA_Prelim_2024_JULIAN_Rev.1.pdf#page=7"
+  },
+  {
+    "storm": "Marce",
+    "eventId": 1001121,
+    "split": "development",
+    "episodes": [2, 4, 6, 8, 10],
+    "missing": [],
+    "firstSignal": null,
+    "warned": [],
+    "clear": ["Angeles", "Malolos", "Manila"],
+    "source": "https://pubfiles.pagasa.dost.gov.ph/pagasaweb/files/tamss/weather/tcprelimsummary/PAGASA_Prelim_2024_MARCE_Rev.1.pdf#page=7",
+    "clearSource": "https://pubfiles.pagasa.dost.gov.ph/pagasaweb/files/tamss/weather/tcprelimsummary/PAGASA_Prelim_2024_MARCE_Rev.1.pdf#page=7"
+  },
+  {
+    "storm": "Gorio",
+    "eventId": 1001194,
+    "split": "holdout",
+    "episodes": [18, 20],
+    "missing": [16, 19, 21],
+    "firstSignal": "2025-08-12T03:00:00Z",
+    "warned": ["Basco", "Itbayat"],
+    "clear": ["Calayan", "Babuyan Claro", "Aparri", "Laoag", "Tuguegarao"],
+    "source": "https://www.gmanetwork.com/news/scitech/weather/955587/signal-no-1-up-over-batanes-as-gorio-moves-westward-over-philippine-sea/story/",
+    "clearSource": "https://pubfiles.pagasa.dost.gov.ph/pagasaweb/files/tamss/weather/tcprelimsummary/PAGASA_Prelim_2025_GORIO_rev1.pdf#page=4"
+  },
+  {
+    "storm": "Uwan",
+    "eventId": 1001234,
+    "split": "holdout",
+    "episodes": [10, 11, 12, 14, 15, 19, 20],
+    "missing": [],
+    "firstSignal": "2025-11-07T09:00:00Z",
+    "warned": ["Legazpi", "Virac", "Laoang", "Arteche", "Guiuan", "Tacloban", "Cebu"],
+    "clear": ["Davao"],
+    "source": "https://pubfiles.pagasa.dost.gov.ph/pagasaweb/files/agriculture/tropical_cyclone/pdf/tc_agriculture_690dcf439fb16.pdf#page=2",
+    "clearSource": "https://pubfiles.pagasa.dost.gov.ph/pagasaweb/files/tamss/weather/tcprelimsummary/PAGASA_Prelim_2025_UWAN_rev1.pdf#page=8"
+  }
+]

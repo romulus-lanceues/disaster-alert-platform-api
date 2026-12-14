@@ -5,20 +5,73 @@ import dev.romulus_lanceues.tanaw_api.ingestion.gdacs.dto.GdacsFeatureProperties
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.ObjectMapper;
 
+import java.time.Duration;
 import java.time.OffsetDateTime;
 
 @Service
 @RequiredArgsConstructor
 class GdacsCyclonePersistence {
 
+    private static final Duration BULLETIN_RETRY_DELAY = Duration.ofMinutes(5);
+
     private final GdacsCycloneRepository repository;
+    private final GdacsForecastMatchRepository forecastMatches;
+    private final ObjectMapper objectMapper;
 
     @Transactional
-    public void storeGeometry(GdacsGeometryRequest request, GdacsEpisodeGeometry geometry, OffsetDateTime fetchedAt) {
+    public void storeGeometry(GdacsGeometryRequest request, GdacsEpisodeGeometry geometry, GdacsTimedForecast forecast,
+                              OffsetDateTime fetchedAt) {
         // Serialize with episode discovery, then recheck the queued revision after the HTTP request.
         repository.lockEvent(request.eventId());
-        repository.storeGeometry(request, geometry, fetchedAt);
+        boolean savedLatestRevision = repository.storeGeometry(request, geometry,
+                forecast == null ? null : objectMapper.writeValueAsString(forecast), fetchedAt,
+                nextRetry(request, geometry, forecast, fetchedAt));
+        if (savedLatestRevision && forecast != null) {
+            recordForecast(request, forecast, fetchedAt);
+        }
+    }
+
+    @Transactional
+    public GdacsEpisodeGeometry prepareBulletinRetry(GdacsGeometryRequest request, OffsetDateTime now) {
+        repository.lockEvent(request.eventId());
+        // A bulletin received before issue is already verified. Consume it and match atomically.
+        var deferred = repository.takeDueForecast(request, now);
+        if (deferred.isPresent()) {
+            var forecast = objectMapper.readValue(deferred.get(), GdacsTimedForecast.class);
+            forecastMatches.recordObservations(request, forecast, now);
+            return null;
+        }
+        return repository.findDueBulletinGeometry(request, now)
+                .map(payload -> GdacsEpisodeGeometry.parse(objectMapper.readTree(payload), request))
+                .orElse(null);
+    }
+
+    @Transactional
+    public void storeRetriedBulletin(GdacsGeometryRequest request, GdacsEpisodeGeometry geometry,
+                                     GdacsTimedForecast forecast, OffsetDateTime evaluatedAt) {
+        repository.lockEvent(request.eventId());
+        boolean saved = repository.storeBulletinRetry(request,
+                forecast == null ? null : objectMapper.writeValueAsString(forecast), evaluatedAt,
+                nextRetry(request, geometry, forecast, evaluatedAt));
+        if (saved && forecast != null) {
+            recordForecast(request, forecast, evaluatedAt);
+        }
+    }
+
+    private OffsetDateTime nextRetry(GdacsGeometryRequest request, GdacsEpisodeGeometry geometry,
+                                     GdacsTimedForecast forecast, OffsetDateTime now) {
+        if (forecast != null) {
+            return forecast.issuedAt().isAfter(now.toInstant()) ? forecast.issuedAt().atOffset(now.getOffset()) : null;
+        }
+        return GdacsClient.supportsBulletin(request, geometry)
+                ? now.plus(BULLETIN_RETRY_DELAY) : null;
+    }
+
+    private void recordForecast(GdacsGeometryRequest request, GdacsTimedForecast forecast, OffsetDateTime now) {
+        repository.retainForecast(request);
+        forecastMatches.recordObservations(request, forecast, now);
     }
 
     @Transactional

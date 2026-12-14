@@ -1,0 +1,18 @@
+{
+  "sourceUrl": "https://www.gdacs.org/Cyclones/report.aspx?episodeid=19&eventid=1001234&eventtype=TC&sourceid=JTWC",
+  "eventId": 1001234,
+  "episodeId": 19,
+  "upstreamSource": "JTWC",
+  "issuedAt": "2025-11-08T18:00:00Z",
+  "issuePosition": {"longitude": 126.6, "latitude": 13.7, "validAt": "2025-11-08T18:00:00Z"},
+  "verifiedLegEnds": [1, 2],
+  "positions": [
+    {"longitude": 123.5, "latitude": 14.9, "validAt": "2025-11-09T06:00:00Z"},
+    {"longitude": 120.8, "latitude": 16.3, "validAt": "2025-11-09T18:00:00Z"},
+    {"longitude": 119.0, "latitude": 17.4, "validAt": "2025-11-10T06:00:00Z"},
+    {"longitude": 118.2, "latitude": 18.5, "validAt": "2025-11-10T18:00:00Z"},
+    {"longitude": 118.2, "latitude": 20.7, "validAt": "2025-11-11T18:00:00Z"},
+    {"longitude": 120.7, "latitude": 23.7, "validAt": "2025-11-12T18:00:00Z"},
+    {"longitude": 123.5, "latitude": 25.6, "validAt": "2025-11-13T18:00:00Z"}
+  ]
+}

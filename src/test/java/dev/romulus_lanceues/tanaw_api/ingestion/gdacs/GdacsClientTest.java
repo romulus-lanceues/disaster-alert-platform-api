@@ -18,9 +18,11 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -35,6 +37,7 @@ class GdacsClientTest {
 
     private static final String SEARCH_PATH = "/gdacsapi/api/Events/geteventlist/SEARCH";
     private static final String GEOMETRY_PATH = "/gdacsapi/api/polygons/getgeometry";
+    private static final String BULLETIN_PATH = "/Cyclones/report.aspx";
     private static final LocalDate UWAN_FROM = LocalDate.of(2025, 11, 4);
     private static final LocalDate UWAN_TO = LocalDate.of(2025, 11, 13);
 
@@ -485,6 +488,73 @@ class GdacsClientTest {
                     .isInstanceOf(ResourceAccessException.class);
         } finally {
             releaseResponse.countDown();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {19, 20})
+    void verifiesTimedForecastsForConsecutiveUwanEpisodes(long episodeId) throws IOException {
+        String bulletin = bulletinFixture(episodeId);
+        server.createContext(BULLETIN_PATH, exchange -> {
+            try (exchange) {
+                if (!Set.of(exchange.getRequestURI().getRawQuery().split("&")).equals(
+                        Set.of("episodeid=" + episodeId, "eventid=1001234", "eventtype=TC", "sourceid=JTWC"))) {
+                    exchange.sendResponseHeaders(400, -1);
+                    return;
+                }
+                writeResponse(exchange, 200, bulletin);
+            }
+        });
+        var request = new GdacsGeometryRequest(UUID.randomUUID(), 1001234, episodeId, "JTWC", geometryUrl(),
+                OffsetDateTime.parse("2026-02-11T15:18:59.037Z"));
+        var geometry = forecastGeometry(episodeId, request);
+
+        assertThat(client(Duration.ofSeconds(5)).fetchTimedForecast(request, geometry)).hasValueSatisfying(forecast -> {
+            assertThat(forecast.episodeId()).isEqualTo(episodeId);
+            assertThat(forecast.issuedAt()).isEqualTo(Instant.parse(
+                    episodeId == 19 ? "2025-11-08T18:00:00Z" : "2025-11-09T00:00:00Z"));
+            assertThat(forecast.verifiedLegEnds()).containsExactlyElementsOf(episodeId == 19
+                    ? List.of(1, 2) : List.of(0, 1, 2, 3, 4, 5, 6));
+            assertThat(forecast.positions()).hasSize(7);
+            assertThat(forecast.positions().getFirst()).isEqualTo(episodeId == 19
+                    ? new GdacsTimedForecast.Position(123.5, 14.9, Instant.parse("2025-11-09T06:00:00Z"))
+                    : new GdacsTimedForecast.Position(121.8, 15.4, Instant.parse("2025-11-09T12:00:00Z")));
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"event", "episode", "source", "issue time", "coordinates", "marker conflict", "missing"})
+    void skipsUnavailableOrMismatchedBulletins(String mismatch) throws IOException {
+        String bulletin = bulletinFixture(19);
+        String body = switch (mismatch) {
+            case "event" -> bulletin.replace("eventid=1001234", "eventid=1001235");
+            case "episode" -> bulletin.replace("episodeid=19", "episodeid=20");
+            case "source" -> bulletin.replace("GDACS JTWC", "GDACS JMA");
+            case "issue time" -> bulletin.replace("08 Nov 2025 18:00", "08 Nov 2025 17:00");
+            case "marker conflict" -> bulletin.replace("14.9,", "13.3,").replaceFirst("123[.]5", "128.1");
+            case "coordinates" -> bulletin.replace("120.8", "121.8");
+            default -> "";
+        };
+        server.createContext(BULLETIN_PATH, exchange -> {
+            try (exchange) {
+                writeResponse(exchange, mismatch.equals("missing") ? 404 : 200, body);
+            }
+        });
+        var request = geometryRequest(geometryUrl());
+
+        assertThat(client(Duration.ofSeconds(5)).fetchTimedForecast(request, forecastGeometry(19, request))).isEmpty();
+    }
+
+    private GdacsEpisodeGeometry forecastGeometry(long episodeId, GdacsGeometryRequest request) throws IOException {
+        String name = episodeId == 19 ? "uwan-episode-19-geometry.json" : "uwan-episode-20-forecast-geometry.json";
+        try (var stream = getClass().getResourceAsStream("/gdacs/" + name)) {
+            return GdacsEpisodeGeometry.parse(JsonMapper.builder().build().readTree(stream), request);
+        }
+    }
+
+    private String bulletinFixture(long episodeId) throws IOException {
+        try (var stream = getClass().getResourceAsStream("/gdacs/uwan-episode-" + episodeId + "-bulletin-timeline.html")) {
+            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
         }
     }
 

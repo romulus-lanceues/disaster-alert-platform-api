@@ -87,6 +87,25 @@ record GdacsEpisodeGeometry(JsonNode payload, List<JsonNode> forecastTrack, List
         }
     }
 
+    static boolean hasValidMarkerBounds(JsonNode feature) {
+        var geometry = feature.path("geometry");
+        var area = switch (geometry.path("type").asString("")) {
+            case "Polygon" -> readPolygon(geometry.path("coordinates"));
+            case "MultiPolygon" -> readMultiPolygon(geometry.path("coordinates"));
+            default -> null;
+        };
+        if (!isUsableArea(area)) {
+            return false;
+        }
+        var bounds = area.getEnvelopeInternal();
+        var box = feature.path("bbox");
+        return box.isArray() && box.size() == 4
+                && box.get(0).asDouble(Double.NaN) == bounds.getMinX()
+                && box.get(1).asDouble(Double.NaN) == bounds.getMinY()
+                && box.get(2).asDouble(Double.NaN) == bounds.getMaxX()
+                && box.get(3).asDouble(Double.NaN) == bounds.getMaxY();
+    }
+
     private static boolean isValidGeometry(String type, JsonNode coordinates) {
         return switch (type) {
             case "Point" -> isValidPosition(coordinates);
