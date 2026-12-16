@@ -100,7 +100,7 @@ gdacs:
   initial-delay: PT3M
   poll-interval: PT5M
   connect-timeout: PT5S
-  read-timeout: PT20S
+  read-timeout: PT60S
   geometry-poll-interval: PT2M
   geometry-initial-delay: PT4M
 alert:
