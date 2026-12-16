@@ -2,18 +2,16 @@ package dev.romulus_lanceues.tanaw_api.ingestion.pagasa;
 
 import lombok.extern.slf4j.Slf4j;
 import org.jsoup.Jsoup;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.time.Duration;
-import java.util.List;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashSet;
 
 @Component
 @Slf4j
@@ -22,19 +20,7 @@ class PagasaDiscoveryJob {
     private final RestClient client;
     private final ApplicationEventPublisher events;
 
-    @Autowired
-    PagasaDiscoveryJob(ApplicationEventPublisher events) {
-        this(createClient(), events);
-    }
-
-    private static RestClient createClient() {
-        var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
-        var factory = new JdkClientHttpRequestFactory(http);
-        factory.setReadTimeout(Duration.ofSeconds(20));
-        return RestClient.builder().requestFactory(factory).build();
-    }
-
-    PagasaDiscoveryJob(RestClient client, ApplicationEventPublisher events) {
+    PagasaDiscoveryJob(@Qualifier("pagasaRestClient") RestClient client, ApplicationEventPublisher events) {
         this.client = client;
         this.events = events;
     }
@@ -43,48 +29,57 @@ class PagasaDiscoveryJob {
     void discover() {
         for (Product product : Product.values()) {
             try {
-                var documents = currentDocuments(product);
-                log.info("PAGASA {} discovery found {} current document(s)", product, documents.size());
-                for (URI url : documents) {
-                    events.publishEvent(new Publication(product, url));
-                }
+                discover(product);
             } catch (RestClientException | IllegalArgumentException ex) {
                 log.warn("PAGASA {} discovery failed ({}). Will retry next poll.", product, ex.getClass().getSimpleName());
             }
         }
     }
 
-    private List<URI> currentDocuments(Product product) {
-        String html = client.get().uri(product.page).exchange((request, response) -> {
-            if (!response.getStatusCode().is2xxSuccessful()) {
-                throw new RestClientException("PAGASA page request failed");
+    private String fetchPage(URI page) {
+        return client.get().uri(page).exchange((request, response) -> {
+            try (var body = response.getBody()) {
+                if (!response.getStatusCode().is2xxSuccessful()) {
+                    throw new RestClientException("PAGASA page request failed");
+                }
+                int limit = 2 * 1024 * 1024;
+                byte[] bytes = body.readNBytes(limit + 1);
+                if (bytes.length > limit) {
+                    throw new RestClientException("PAGASA page exceeds size limit");
+                }
+                return new String(bytes, StandardCharsets.UTF_8);
             }
-            int limit = 2 * 1024 * 1024;
-            byte[] bytes = response.getBody().readNBytes(limit + 1);
-            if (bytes.length > limit) {
-                throw new RestClientException("PAGASA page exceeds size limit");
-            }
-            return new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
         });
-        var content = Jsoup.parse(html, product.page.toString())
+    }
+
+    private void discover(Product product) {
+        var content = Jsoup.parse(fetchPage(product.page), product.page.toString())
                 .select(".tropical-cyclone-weather-bulletin-page .article-content");
         var links = switch (product) {
             case ADVISORY -> content.select("iframe[src]").eachAttr("abs:src");
             // The same tab also contains a nested archive of older PDFs.
             case BULLETIN -> content.select(".tab-pane[id^=tcwb-] > a[href]").eachAttr("abs:href");
         };
-        var documents = links.stream()
-                .map(link -> URI.create(link.split("#", 2)[0]))
-                .filter(uri -> "https".equalsIgnoreCase(uri.getScheme()))
-                .filter(uri -> "pubfiles.pagasa.dost.gov.ph".equalsIgnoreCase(uri.getRawAuthority()))
-                .filter(uri -> uri.getPath().endsWith(".pdf"))
-                .distinct()
-                .toList();
+        var documents = new LinkedHashSet<URI>();
+        for (String link : links) {
+            try {
+                URI url = URI.create(link.split("#", 2)[0]);
+                if (PagasaDocumentClient.approved(url)) {
+                    documents.add(url);
+                }
+            } catch (IllegalArgumentException ex) {
+                log.warn("Skipping malformed PAGASA {} link", product);
+            }
+        }
         if (documents.isEmpty() && content.select("h3").stream()
                 .noneMatch(heading -> heading.text().equalsIgnoreCase(product.inactiveMessage))) {
-            throw new RestClientException("Unrecognized PAGASA page");
+            log.warn("PAGASA {} unrecognized page. Will retry next poll.", product);
+            return;
         }
-        return documents;
+        log.info("PAGASA {} discovery found {} current document(s)", product, documents.size());
+        for (URI url : documents) {
+            events.publishEvent(new Publication(product, url));
+        }
     }
 
     enum Product {
