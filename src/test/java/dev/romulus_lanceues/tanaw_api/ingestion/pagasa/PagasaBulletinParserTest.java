@@ -6,6 +6,8 @@ import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -86,7 +88,50 @@ class PagasaBulletinParserTest {
         assertThatThrownBy(() -> parser.parse(new byte[]{1, 2, 3})).isInstanceOf(IOException.class);
     }
 
-    private static byte[] pdf(String... pages) throws IOException {
+    @ParameterizedTest
+    @ValueSource(strings = {"Wind threat:", "Wind threat :"})
+    void doesNotSilentlyDropASignalWhenItsDescriptionStartsOnTheSameLine(String label) throws IOException {
+        var bulletin = parser.parse(pdf(HEADING, """
+                TROPICAL CYCLONE WIND SIGNALS (TCWS) IN EFFECT
+                2 %s Gale-force winds
+                Batanes - -
+                Warning lead time: 24 hours
+                1
+                Wind threat: Strong winds
+                Isabela - -
+                Warning lead time: 36 hours
+                OTHER HAZARDS AFFECTING LAND AREAS
+                """.formatted(label)));
+
+        assertThat(bulletin.windSignals()).containsExactly(
+                new PagasaBulletinParser.WindSignal(2, "Batanes"),
+                new PagasaBulletinParser.WindSignal(1, "Isabela"));
+    }
+
+    @Test
+    void acceptsRepeatedPageHeadingAfterAnExplicitNoSignalNotice() throws IOException {
+        var bulletin = parser.parse(pdf(HEADING + """
+                TROPICAL CYCLONE WIND SIGNALS (TCWS) IN EFFECT
+                No Wind Signal is currently hoisted
+                """, HEADING + """
+                Page 2 of 3
+                OTHER HAZARDS AFFECTING LAND AREAS
+                """));
+
+        assertThat(bulletin.windSignals()).isEmpty();
+    }
+
+    @Test
+    void rejectsAConflictingProductHeadingBeforeTheBulletin() throws IOException {
+        byte[] mixed = pdf(HEADING.replace("BULLETIN", "ADVISORY"), HEADING, """
+                TROPICAL CYCLONE WIND SIGNALS (TCWS) IN EFFECT
+                No Wind Signal is currently hoisted
+                OTHER HAZARDS AFFECTING LAND AREAS
+                """);
+        assertThatThrownBy(() -> parser.parse(mixed)).isInstanceOf(IOException.class);
+    }
+
+    static byte[] pdf(String... pages) throws IOException {
         try (var document = new PDDocument(); var bytes = new ByteArrayOutputStream()) {
             var font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
             for (String text : pages) {

@@ -1,8 +1,11 @@
 package dev.romulus_lanceues.tanaw_api.ingestion.pagasa;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.event.EventListener;
 import org.springframework.http.HttpHeaders;
@@ -10,6 +13,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.http.client.MockClientHttpResponse;
 import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.client.RestClient;
 
 import java.io.ByteArrayInputStream;
@@ -17,6 +21,7 @@ import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static dev.romulus_lanceues.tanaw_api.ingestion.pagasa.PagasaDiscoveryJob.*;
 import static dev.romulus_lanceues.tanaw_api.ingestion.pagasa.PagasaDocumentClient.*;
@@ -35,6 +40,25 @@ class PagasaDocumentClientTest {
     private final MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
     private final RestClient http = builder.build();
     private final PagasaDocumentClient client = new PagasaDocumentClient(http, Optional.empty());
+
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void versionLookupFailureSkipsTheRequestAndAllowsRetry(CapturedOutput output) {
+        var firstLookup = new AtomicBoolean(true);
+        var conditional = new PagasaDocumentClient(http, Optional.of(url -> {
+            if (firstLookup.getAndSet(false)) {
+                throw new CannotCreateTransactionException("private database details");
+            }
+            return Optional.empty();
+        }));
+        server.expect(requestTo(URL)).andRespond(withSuccess(PDF, MediaType.APPLICATION_PDF));
+
+        assertThat(conditional.download(ADVISORY)).isNull();
+        assertThat(conditional.download(ADVISORY).bytes()).isEqualTo(PDF);
+        server.verify();
+        assertThat(output.getAll()).contains("ADVISORY version lookup failed")
+                .doesNotContain("private database details");
+    }
 
     @Test
     void publicationTriggersDownloadAndOnlySuccessfulResponsesReachTheNextStage() {

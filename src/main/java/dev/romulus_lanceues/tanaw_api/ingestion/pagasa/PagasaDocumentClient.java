@@ -4,10 +4,12 @@ import dev.romulus_lanceues.tanaw_api.ingestion.pagasa.PagasaDiscoveryJob.Public
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.event.EventListener;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.client.ClientHttpResponse;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.TransactionException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
@@ -47,9 +49,17 @@ class PagasaDocumentClient {
             log.warn("Rejected unapproved PAGASA {} document URL", publication.product());
             return null;
         }
+        Optional<Validators> stored;
+        try {
+            stored = versions.findByUrl(url);
+        } catch (DataAccessException | TransactionException ex) {
+            log.warn("PAGASA {} version lookup failed ({}). Will retry next poll.",
+                    publication.product(), ex.getClass().getSimpleName());
+            return null;
+        }
+
         try {
             var request = client.get().uri(url);
-            var stored = versions.findByUrl(url);
             stored.ifPresent(version -> request.headers(version::apply));
             return request.exchange((httpRequest, response) -> {
                 var status = response.getStatusCode();
