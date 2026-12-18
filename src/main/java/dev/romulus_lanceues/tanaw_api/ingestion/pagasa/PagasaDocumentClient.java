@@ -1,6 +1,7 @@
 package dev.romulus_lanceues.tanaw_api.ingestion.pagasa;
 
 import dev.romulus_lanceues.tanaw_api.ingestion.pagasa.PagasaDiscoveryJob.Publication;
+import dev.romulus_lanceues.tanaw_api.ingestion.pagasa.PagasaIssuanceService.Poll;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.event.EventListener;
@@ -16,7 +17,13 @@ import org.springframework.web.client.RestClientException;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 @Component
 @Slf4j
@@ -25,11 +32,11 @@ class PagasaDocumentClient {
     static final int MAX_DOCUMENT_BYTES = 8 * 1024 * 1024;
 
     private final RestClient client;
-    private final StoredVersions versions;
+    private final PagasaIssuanceService versions;
 
-    PagasaDocumentClient(@Qualifier("pagasaRestClient") RestClient client, Optional<StoredVersions> versions) {
+    PagasaDocumentClient(@Qualifier("pagasaRestClient") RestClient client, PagasaIssuanceService versions) {
         this.client = client;
-        this.versions = versions.orElse(url -> Optional.empty());
+        this.versions = versions;
     }
 
     static boolean approved(URI uri) {
@@ -49,25 +56,39 @@ class PagasaDocumentClient {
             log.warn("Rejected unapproved PAGASA {} document URL", publication.product());
             return null;
         }
-        Optional<Validators> stored;
         try {
-            stored = versions.findByUrl(url);
+            return fetch(publication, versions.beginPoll(url));
         } catch (DataAccessException | TransactionException ex) {
-            log.warn("PAGASA {} version lookup failed ({}). Will retry next poll.",
+            log.warn("PAGASA {} version tracking failed ({}). Will retry next poll.",
                     publication.product(), ex.getClass().getSimpleName());
             return null;
         }
+    }
 
+    // Review requires the original bytes, even when the server would return 304.
+    Optional<byte[]> retrieveForReview(PagasaIssuanceService.ReviewSource source) {
+        if (!approved(source.publication().url())) {
+            return Optional.empty();
+        }
+        var document = fetch(source.publication(), new Poll(0, null, new Validators(null, null)));
+        if (document == null || !PagasaDocumentProcessor.sha256(document.bytes()).equals(source.sha256())) {
+            return Optional.empty();
+        }
+        return Optional.of(document.bytes());
+    }
+
+    private Downloaded fetch(Publication publication, Poll poll) {
         try {
-            var request = client.get().uri(url);
-            stored.ifPresent(version -> request.headers(version::apply));
+            var request = client.get().uri(publication.url());
+            request.headers(poll.validators()::apply);
             return request.exchange((httpRequest, response) -> {
                 var status = response.getStatusCode();
-                if (status.equals(HttpStatus.NOT_MODIFIED) && stored.filter(Validators::available).isPresent()) {
+                if (status.equals(HttpStatus.NOT_MODIFIED) && poll.validators().available()) {
+                    versions.confirmUnchanged(publication, poll);
                     log.debug("PAGASA {} document unchanged", publication.product());
                     return null;
                 }
-                return readDocument(publication, response);
+                return readDocument(publication, response, poll.observation());
             });
         } catch (RestClientException | IllegalArgumentException ex) {
             log.warn("PAGASA {} download failed ({}). Will retry next poll.",
@@ -76,7 +97,8 @@ class PagasaDocumentClient {
         }
     }
 
-    private Downloaded readDocument(Publication publication, ClientHttpResponse response) throws IOException {
+    private Downloaded readDocument(Publication publication, ClientHttpResponse response, long observation)
+            throws IOException {
         // Close early on rejection so JdkClientHttpResponse cannot drain an oversized stream.
         try (var body = response.getBody()) {
             if (!response.getStatusCode().equals(HttpStatus.OK)) {
@@ -98,17 +120,38 @@ class PagasaDocumentClient {
                 log.warn("PAGASA {} response lacks a PDF header", publication.product());
                 return null;
             }
-            return new Downloaded(publication, bytes,
-                    new Validators(headers.getETag(), headers.getFirst(HttpHeaders.LAST_MODIFIED)));
+            var validators = new Validators(singleHeader(headers, HttpHeaders.ETAG),
+                    singleHeader(headers, HttpHeaders.LAST_MODIFIED));
+            return new Downloaded(publication, bytes, validators, observation);
         }
     }
 
-    // Only committed issuances can supply validators. A download alone must never suppress a retry.
-    interface StoredVersions {
-        Optional<Validators> findByUrl(URI url);
+    private static String singleHeader(HttpHeaders headers, String name) {
+        var values = headers.get(name);
+        return values != null && values.size() == 1 ? values.getFirst() : null;
     }
 
     record Validators(String etag, String lastModified) {
+        // Only forward a single quoted entity tag. A bare wildcard would match every revision.
+        private static final Pattern ENTITY_TAG = Pattern.compile("(?:W/)?\"[!#-~]*\"");
+        private static final DateTimeFormatter HTTP_DATE = DateTimeFormatter
+                .ofPattern("EEE, dd MMM uuuu HH:mm:ss 'GMT'", Locale.US)
+                .withResolverStyle(ResolverStyle.STRICT);
+
+        // Validate both incoming headers and values loaded from earlier polls.
+        Validators {
+            if (etag != null && !ENTITY_TAG.matcher(etag).matches()) {
+                etag = null;
+            }
+            if (lastModified != null) {
+                try {
+                    LocalDateTime.parse(lastModified, HTTP_DATE);
+                } catch (DateTimeParseException ex) {
+                    lastModified = null;
+                }
+            }
+        }
+
         boolean available() {
             return etag != null || lastModified != null;
         }
@@ -122,5 +165,5 @@ class PagasaDocumentClient {
         }
     }
 
-    record Downloaded(Publication publication, byte[] bytes, Validators validators) {}
+    record Downloaded(Publication publication, byte[] bytes, Validators validators, long observation) {}
 }

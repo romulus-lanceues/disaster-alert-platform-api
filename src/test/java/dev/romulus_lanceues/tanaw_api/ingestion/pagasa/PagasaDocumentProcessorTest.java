@@ -22,17 +22,19 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Optional;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import static dev.romulus_lanceues.tanaw_api.ingestion.pagasa.PagasaBulletinParserTest.pdf;
 import static dev.romulus_lanceues.tanaw_api.ingestion.pagasa.PagasaDiscoveryJob.Product.*;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.mock;
 
 class PagasaDocumentProcessorTest {
 
     // Shortened first-page layout of PAGASA's Cempaka advisory (TCA%234.pdf).
-    private static final String CEMPAKA = """
+    static final String CEMPAKA = """
             TROPICAL CYCLONE ADVISORY NR. 4
             Typhoon CEMPAKA
             Issued at 11:00 PM, 08 November 2026
@@ -45,7 +47,7 @@ class PagasaDocumentProcessorTest {
             TRACK AND INTENSITY FORECAST
             12-Hour Forecast
             """;
-    private static final String SAMUEL = """
+    static final String SAMUEL = """
             TROPICAL CYCLONE BULLETIN NR. 1
             Typhoon SAMUEL (CEMPAKA)
             Issued at 11:00 AM, 09 November 2026
@@ -54,38 +56,46 @@ class PagasaDocumentProcessorTest {
             OTHER HAZARDS AFFECTING LAND AREAS
             """;
 
-    private final PagasaDocumentProcessor processor = new PagasaDocumentProcessor(Optional.empty());
+    private final PagasaIssuanceService service = mock(PagasaIssuanceService.class);
+    private final PagasaDocumentProcessor processor = new PagasaDocumentProcessor(service);
+
+    PagasaDocumentProcessorTest() {
+        given(service.store(any())).willReturn(true);
+    }
+
+    private AnnotationConfigApplicationContext context() {
+        var context = new AnnotationConfigApplicationContext();
+        context.registerBean(PagasaIssuanceService.class, () -> service);
+        context.register(PagasaDocumentProcessor.class, Receiver.class);
+        context.refresh();
+        return context;
+    }
 
     @Test
     void publishesStructuredAdvisoryWithSourceMetadataAndOriginalByteFingerprint() throws Exception {
         var document = download(ADVISORY, pdf(CEMPAKA));
         String expected = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(document.bytes()));
-        try (var context = new AnnotationConfigApplicationContext(PagasaDocumentProcessor.class, Receiver.class)) {
+        try (var context = context()) {
             var results = context.getBean(Receiver.class).results;
             context.publishEvent(download(ADVISORY, new byte[]{1, 2, 3}));
             context.publishEvent(document);
 
             var advisory = new PagasaPdfParser.Advisory(4, "CEMPAKA", Instant.parse("2026-11-08T15:00:00Z"),
+                    Instant.parse("2026-11-09T03:00:00Z"),
                     "TYPHOON CEMPAKA MAINTAINS ITS STRENGTH AS IT CONTINUES TO MOVE WEST NORTHWESTWARD.");
-            assertThat(results).containsExactly(new Parsed(document.publication(), document.validators(), expected, advisory));
+            assertThat(results).containsExactly(new Parsed(document.publication(), document.validators(),
+                    expected, advisory, document.observation()));
         }
     }
 
     @Test
     @ExtendWith(OutputCaptureExtension.class)
     void fingerprintFailureSkipsOnlyThatPublicationAndAllowsRetry(CapturedOutput output) throws IOException {
-        var firstLookup = new AtomicBoolean(true);
         var advisory = download(ADVISORY, pdf(CEMPAKA));
         var bulletin = download(BULLETIN, pdf(SAMUEL));
-        try (var context = new AnnotationConfigApplicationContext()) {
-            context.registerBean(PagasaDocumentProcessor.StoredFingerprints.class, () -> (product, hash) -> {
-                if (firstLookup.getAndSet(false)) {
-                    throw new DataAccessResourceFailureException("private database details");
-                }
-                return false;
-            });
-            context.register(PagasaDocumentProcessor.class, Receiver.class);
-            context.refresh();
+        given(service.confirmExisting(any(), any(), any(), anyLong()))
+                .willThrow(new DataAccessResourceFailureException("private database details")).willReturn(false);
+        try (var context = context()) {
             var results = context.getBean(Receiver.class).results;
 
             context.publishEvent(advisory);
@@ -105,14 +115,14 @@ class PagasaDocumentProcessorTest {
         var document = download(BULLETIN, pdf(SAMUEL));
         var parsed = processor.process(document);
         assertThat(parsed.issuance()).isEqualTo(new PagasaBulletinParser.Bulletin(
-                1, "SAMUEL", "CEMPAKA", Instant.parse("2026-11-09T03:00:00Z"), List.of()));
+                1, "SAMUEL", "CEMPAKA", Instant.parse("2026-11-09T03:00:00Z"), null, List.of()));
         assertThat(processor.process(document)).isEqualTo(parsed);
 
-        var committed = new PagasaDocumentProcessor(Optional.of((product, hash) ->
-                product == BULLETIN && hash.equals(parsed.sha256())));
-        assertThat(committed.process(document)).isNull();
+        given(service.confirmExisting(document.publication(), parsed.sha256(),
+                document.validators(), document.observation())).willReturn(true);
+        assertThat(processor.process(document)).isNull();
         var changed = download(BULLETIN, pdf(SAMUEL.replace("NR. 1", "NR. 2")));
-        assertThat(committed.process(changed).issuance().number()).isEqualTo(2);
+        assertThat(processor.process(changed).issuance().number()).isEqualTo(2);
     }
 
     @Test
@@ -125,13 +135,18 @@ class PagasaDocumentProcessorTest {
     }
 
     @Test
+    void rejectsExpiredValidityAtIssueTime() throws IOException {
+        assertThat(processor.process(download(ADVISORY, pdf(CEMPAKA.replace("tomorrow", "today"))))).isNull();
+    }
+
+    @Test
     void rejectsExcessivePageCounts() throws IOException {
         assertThat(processor.process(download(ADVISORY, pdf(java.util.Collections.nCopies(17, CEMPAKA)
                 .toArray(String[]::new))))).isNull();
     }
 
-    private static final String NO_SIGNAL = "No Wind Signal is currently hoisted";
-    private static final String LEVEL_ONE = """
+    static final String NO_SIGNAL = "No Wind Signal is currently hoisted";
+    static final String LEVEL_ONE = """
             1
             Wind threat: Strong winds
             Isabela - -
@@ -157,7 +172,7 @@ class PagasaDocumentProcessorTest {
     @ParameterizedTest
     @MethodSource("ambiguousTables")
     void publishesNothingForContradictoryOrPartiallyParsedSignals(String table) throws IOException {
-        try (var context = new AnnotationConfigApplicationContext(PagasaDocumentProcessor.class, Receiver.class)) {
+        try (var context = context()) {
             context.publishEvent(download(BULLETIN, pdf(SAMUEL.replace(NO_SIGNAL, table))));
             assertThat(context.getBean(Receiver.class).results).isEmpty();
         }
@@ -165,7 +180,7 @@ class PagasaDocumentProcessorTest {
 
     private static Downloaded download(Product product, byte[] bytes) {
         var publication = new Publication(product, URI.create("https://pubfiles.pagasa.dost.gov.ph/current.pdf"));
-        return new Downloaded(publication, bytes, new Validators("\"v1\"", null));
+        return new Downloaded(publication, bytes, new Validators("\"v1\"", null), 1);
     }
 
     static class Receiver {

@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.Writer;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
@@ -24,6 +25,14 @@ final class PagasaPdfParser {
             .appendPattern("h:mm a, d MMMM uuuu")
             .toFormatter(Locale.ENGLISH)
             .withResolverStyle(ResolverStyle.STRICT);
+
+    private static final DateTimeFormatter CLOCK_TIME = new DateTimeFormatterBuilder()
+            .parseCaseInsensitive().appendPattern("h:mm a").toFormatter(Locale.ENGLISH)
+            .withResolverStyle(ResolverStyle.STRICT);
+    private static final Pattern VALIDITY = Pattern.compile(
+            "(?im)^\\h*\\(?Valid for broadcast\\b([^\\r\\n]*)");
+    private static final Pattern DEADLINE = Pattern.compile(
+            "(?i)until the next (?:advisory|bulletin)(?: to be issued)? at (\\d{1,2}:\\d{2} [AP]M) (today|tomorrow)\\.?\\)?");
 
     private static final Pattern HEADING = Pattern.compile(
             "(?im)^\\h*TROPICAL CYCLONE (ADVISORY|BULLETIN) (?:NR|NO)\\.?\\h+(\\d+)\\h*\\R"
@@ -67,11 +76,38 @@ final class PagasaPdfParser {
                 throw new IOException("Conflicting PAGASA issuance headings");
             }
         }
+        Instant validUntil = validUntil(body, issuedAt);
         return switch (product) {
-            case BULLETIN -> new PagasaBulletinParser.Bulletin(number, name, alias, issuedAt,
+            case BULLETIN -> new PagasaBulletinParser.Bulletin(number, name, alias, issuedAt, validUntil,
                     PagasaBulletinParser.signalsFrom(body));
-            case ADVISORY -> new Advisory(number, alias == null ? name : alias, issuedAt, statement(body));
+            case ADVISORY -> new Advisory(number, alias == null ? name : alias, issuedAt, validUntil, statement(body));
         };
+    }
+
+    private static Instant validUntil(String body, Instant issuedAt) throws IOException {
+        var lines = VALIDITY.matcher(body);
+        Instant result = null;
+        while (lines.find()) {
+            var deadline = DEADLINE.matcher(normalize(lines.group(1)));
+            if (!deadline.matches()) {
+                throw new IOException("Unrecognized PAGASA validity");
+            }
+            var date = issuedAt.atZone(MANILA).toLocalDate();
+            if (deadline.group(2).equalsIgnoreCase("tomorrow")) {
+                date = date.plusDays(1);
+            }
+            try {
+                var time = LocalTime.parse(deadline.group(1), CLOCK_TIME);
+                Instant expiry = date.atTime(time).atZone(MANILA).toInstant();
+                if (!expiry.isAfter(issuedAt) || (result != null && !result.equals(expiry))) {
+                    throw new IOException("Inconsistent PAGASA validity");
+                }
+                result = expiry;
+            } catch (DateTimeParseException ex) {
+                throw new IOException("Invalid PAGASA validity time", ex);
+            }
+        }
+        return result;
     }
 
     private static String statement(String body) throws IOException {
@@ -123,7 +159,8 @@ final class PagasaPdfParser {
         int number();
         String internationalName();
         Instant issuedAt();
+        Instant validUntil();
     }
 
-    record Advisory(int number, String internationalName, Instant issuedAt, String statement) implements Issuance {}
+    record Advisory(int number, String internationalName, Instant issuedAt, Instant validUntil, String statement) implements Issuance {}
 }

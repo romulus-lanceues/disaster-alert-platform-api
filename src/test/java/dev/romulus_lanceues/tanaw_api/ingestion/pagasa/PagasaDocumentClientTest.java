@@ -1,5 +1,6 @@
 package dev.romulus_lanceues.tanaw_api.ingestion.pagasa;
 
+import dev.romulus_lanceues.tanaw_api.ingestion.pagasa.PagasaIssuanceService.Poll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -20,12 +21,12 @@ import java.io.ByteArrayInputStream;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.util.Optional;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import static dev.romulus_lanceues.tanaw_api.ingestion.pagasa.PagasaDiscoveryJob.*;
 import static dev.romulus_lanceues.tanaw_api.ingestion.pagasa.PagasaDocumentClient.*;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.mock;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.*;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.*;
 
@@ -39,24 +40,25 @@ class PagasaDocumentClientTest {
     private final RestClient.Builder builder = RestClient.builder();
     private final MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
     private final RestClient http = builder.build();
-    private final PagasaDocumentClient client = new PagasaDocumentClient(http, Optional.empty());
+    private final PagasaIssuanceService versions = mock(PagasaIssuanceService.class);
+    private final PagasaDocumentClient client = new PagasaDocumentClient(http, versions);
+    private final Poll initial = new Poll(1, null, new Validators(null, null));
+
+    PagasaDocumentClientTest() {
+        given(versions.beginPoll(URL)).willReturn(initial);
+    }
 
     @Test
     @ExtendWith(OutputCaptureExtension.class)
     void versionLookupFailureSkipsTheRequestAndAllowsRetry(CapturedOutput output) {
-        var firstLookup = new AtomicBoolean(true);
-        var conditional = new PagasaDocumentClient(http, Optional.of(url -> {
-            if (firstLookup.getAndSet(false)) {
-                throw new CannotCreateTransactionException("private database details");
-            }
-            return Optional.empty();
-        }));
+        given(versions.beginPoll(URL)).willThrow(new CannotCreateTransactionException("private database details"))
+                .willReturn(initial);
         server.expect(requestTo(URL)).andRespond(withSuccess(PDF, MediaType.APPLICATION_PDF));
 
-        assertThat(conditional.download(ADVISORY)).isNull();
-        assertThat(conditional.download(ADVISORY).bytes()).isEqualTo(PDF);
+        assertThat(client.download(ADVISORY)).isNull();
+        assertThat(client.download(ADVISORY).bytes()).isEqualTo(PDF);
         server.verify();
-        assertThat(output.getAll()).contains("ADVISORY version lookup failed")
+        assertThat(output.getAll()).contains("ADVISORY version tracking failed")
                 .doesNotContain("private database details");
     }
 
@@ -68,6 +70,7 @@ class PagasaDocumentClientTest {
                 .andRespond(withSuccess(PDF, MediaType.APPLICATION_PDF).header(HttpHeaders.ETAG, "\"v1\""));
         try (var context = new AnnotationConfigApplicationContext()) {
             context.registerBean("pagasaRestClient", RestClient.class, () -> http);
+            context.registerBean(PagasaIssuanceService.class, () -> versions);
             context.register(PagasaDocumentClient.class);
             context.registerBean(Receiver.class);
             context.refresh();
@@ -95,27 +98,46 @@ class PagasaDocumentClientTest {
 
     @Test
     void usesStoredEtagAndSkipsUnchangedBodyThenAcceptsNewVersionAtSameUrl() {
-        var conditional = new PagasaDocumentClient(http, Optional.of(url -> {
-            assertThat(url).isEqualTo(URL);
-            return Optional.of(new Validators("\"old\"", MODIFIED));
-        }));
+        given(versions.beginPoll(URL)).willReturn(new Poll(2, 1L, new Validators("\"old\"", MODIFIED)));
         server.expect(requestTo(URL)).andExpect(header(HttpHeaders.IF_NONE_MATCH, "\"old\""))
                 .andRespond(withStatus(HttpStatus.NOT_MODIFIED));
         server.expect(requestTo(URL)).andExpect(header(HttpHeaders.IF_NONE_MATCH, "\"old\""))
                 .andRespond(withSuccess(PDF, MediaType.APPLICATION_PDF).header(HttpHeaders.ETAG, "\"new\""));
 
-        assertThat(conditional.download(ADVISORY)).isNull();
-        assertThat(conditional.download(ADVISORY).validators().etag()).isEqualTo("\"new\"");
+        assertThat(client.download(ADVISORY)).isNull();
+        assertThat(client.download(ADVISORY).validators().etag()).isEqualTo("\"new\"");
         server.verify();
     }
 
     @Test
     void usesLastModifiedWhenThereIsNoEtag() {
-        var conditional = new PagasaDocumentClient(http, Optional.of(url -> Optional.of(new Validators(null, MODIFIED))));
+        given(versions.beginPoll(URL)).willReturn(new Poll(2, 1L, new Validators(null, MODIFIED)));
         server.expect(requestTo(URL)).andExpect(header(HttpHeaders.IF_MODIFIED_SINCE, MODIFIED))
                 .andRespond(withStatus(HttpStatus.NOT_MODIFIED));
 
-        assertThat(conditional.download(ADVISORY)).isNull();
+        assertThat(client.download(ADVISORY)).isNull();
+        server.verify();
+    }
+
+    @Test
+    void discardsAmbiguousHeadersBeforeStorage() {
+        server.expect(requestTo(URL)).andRespond(withSuccess(PDF, MediaType.APPLICATION_PDF)
+                .header(HttpHeaders.ETAG, "\"first\"", "\"second\"")
+                .header(HttpHeaders.LAST_MODIFIED, MODIFIED, MODIFIED));
+
+        assertThat(client.download(ADVISORY).validators().available()).isFalse();
+        server.verify();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"*", "unquoted", "\"a\", \"b\"", "W/*", "\"bad space\""})
+    void malformedEtagFallsBackToValidDate(String etag) {
+        given(versions.beginPoll(URL)).willReturn(new Poll(2, 1L, new Validators(etag, MODIFIED)));
+        server.expect(requestTo(URL)).andExpect(headerDoesNotExist(HttpHeaders.IF_NONE_MATCH))
+                .andExpect(header(HttpHeaders.IF_MODIFIED_SINCE, MODIFIED))
+                .andRespond(withSuccess(PDF, MediaType.APPLICATION_PDF).header(HttpHeaders.ETAG, "W/\"changed\"")
+                        .header(HttpHeaders.LAST_MODIFIED, "Mon, 31 Feb 2026 02:46:15 GMT"));
+        assertThat(client.download(ADVISORY).validators()).isEqualTo(new Validators("W/\"changed\"", null));
         server.verify();
     }
 

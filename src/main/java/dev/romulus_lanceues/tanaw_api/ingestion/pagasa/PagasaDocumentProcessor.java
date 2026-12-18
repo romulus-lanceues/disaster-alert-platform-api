@@ -14,16 +14,15 @@ import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
-import java.util.Optional;
 
 @Component
 @Slf4j
 class PagasaDocumentProcessor {
 
-    private final StoredFingerprints fingerprints;
+    private final PagasaIssuanceService service;
 
-    PagasaDocumentProcessor(Optional<StoredFingerprints> fingerprints) {
-        this.fingerprints = fingerprints.orElse((product, sha256) -> false);
+    PagasaDocumentProcessor(PagasaIssuanceService service) {
+        this.service = service;
     }
 
     // Keep only one PDFBox parse in flight per application instance.
@@ -32,7 +31,8 @@ class PagasaDocumentProcessor {
         Product product = document.publication().product();
         String fingerprint = sha256(document.bytes());
         try {
-            if (fingerprints.exists(product, fingerprint)) {
+            if (service.confirmExisting(document.publication(), fingerprint,
+                    document.validators(), document.observation())) {
                 return null;
             }
         } catch (DataAccessException | TransactionException ex) {
@@ -41,16 +41,24 @@ class PagasaDocumentProcessor {
             return null;
         }
 
+        PagasaPdfParser.Issuance issuance;
         try {
-            var issuance = PagasaPdfParser.parse(document.bytes(), product);
-            return new Parsed(document.publication(), document.validators(), fingerprint, issuance);
+            issuance = PagasaPdfParser.parse(document.bytes(), product);
         } catch (IOException | RuntimeException ex) {
             log.warn("PAGASA {} parsing failed ({}). Will retry next poll.", product, ex.getClass().getSimpleName());
             return null;
         }
+
+        var parsed = new Parsed(document.publication(), document.validators(), fingerprint, issuance, document.observation());
+        try {
+            return service.store(parsed) ? parsed : null;
+        } catch (DataAccessException | TransactionException ex) {
+            log.warn("PAGASA {} storage failed ({}). Will retry next poll.", product, ex.getClass().getSimpleName());
+            return null;
+        }
     }
 
-    private static String sha256(byte[] bytes) {
+    static String sha256(byte[] bytes) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
         } catch (NoSuchAlgorithmException ex) {
@@ -58,10 +66,6 @@ class PagasaDocumentProcessor {
         }
     }
 
-    // The persistence layer must only report fingerprints from committed issuances.
-    interface StoredFingerprints {
-        boolean exists(Product product, String sha256);
-    }
-
-    record Parsed(Publication publication, Validators validators, String sha256, PagasaPdfParser.Issuance issuance) {}
+    record Parsed(Publication publication, Validators validators, String sha256,
+                  PagasaPdfParser.Issuance issuance, long observation) {}
 }

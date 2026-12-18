@@ -104,7 +104,8 @@ public class PagasaBulletinParser {
     }
 
     public record Bulletin(
-            int number, String stormName, String internationalName, Instant issuedAt, List<WindSignal> windSignals)
+            int number, String stormName, String internationalName, Instant issuedAt,
+            Instant validUntil, List<WindSignal> windSignals)
             implements PagasaPdfParser.Issuance {
 
         public Bulletin {
